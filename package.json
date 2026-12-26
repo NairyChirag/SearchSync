@@ -27,7 +27,10 @@
     "reindex": "node services/reindexer/src/cli.ts",
     "unpark": "node services/indexer/src/unpark.ts",
     "compare": "node tools/compare/src/cli.ts",
-    "start:reconciler": "node services/reconciler/src/main.ts"
+    "start:reconciler": "node services/reconciler/src/main.ts",
+    "start:fanout": "node services/fanout/src/main.ts",
+    "recover": "node tools/setup/src/recover.ts",
+    "fault": "node tools/faultlab/src/cli.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",

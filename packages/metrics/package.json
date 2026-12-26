@@ -1,0 +1,12 @@
+{
+  "name": "@searchsync/metrics",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "prom-client": "15.1.3"
+  }
+}

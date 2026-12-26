@@ -31,7 +31,7 @@ test("reads and sets the position of a group that nothing uses yet", async () =>
   for (const { topic, partition, committed } of progress) {
     expect(String(committed)).toBe(offsets[topic]?.[partition]);
   }
-  expect(await topics.memberCount(group)).toBe(0);
+  expect(await topics.isInUse(group)).toBe(false);
 
   await topics.deleteGroup(group);
   await topics.deleteGroup(group);

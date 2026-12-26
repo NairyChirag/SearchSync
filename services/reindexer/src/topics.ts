@@ -1,22 +1,12 @@
 import kafkaClient, { type KafkaJS } from "@confluentinc/kafka-javascript";
 import { DIRTY_BULK, DIRTY_LIVE } from "@searchsync/contracts";
+import { createLagReader, type PartitionProgress } from "@searchsync/kafka";
 import type { Log } from "./deps.ts";
 
 export const dirtyTopics = [DIRTY_LIVE, DIRTY_BULK] as const;
 
 /** topic -> partition -> offset, as stored in index_build.start_offsets. */
 export type Offsets = Record<string, Record<string, string>>;
-
-export interface PartitionProgress {
-  topic: string;
-  partition: string;
-  /** The oldest message that still exists. */
-  low: bigint;
-  /** The offset of the next message. */
-  high: bigint;
-  /** The next message for the group, or null if it has not committed anything. */
-  committed: bigint | null;
-}
 
 /** The dirty topics and the consumer groups that read them. */
 export interface DirtyTopics {
@@ -25,7 +15,8 @@ export interface DirtyTopics {
   progress(group: string): Promise<PartitionProgress[]>;
   /** Sets the position of a group without members. */
   commit(group: string, offsets: Offsets): Promise<void>;
-  memberCount(group: string): Promise<number>;
+  /** Whether anything consumes with this group. */
+  isInUse(group: string): Promise<boolean>;
   /** Does nothing if the group does not exist. */
   deleteGroup(group: string): Promise<void>;
   close(): Promise<void>;
@@ -38,16 +29,18 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
   const kafka = new kafkaClient.KafkaJS.Kafka({
     kafkaJS: { brokers: brokers.split(","), logger: clientLogger(log) },
   });
+  const reader = createLagReader(brokers);
   const admin = kafka.admin();
   await admin.connect();
 
-  const memberCount = async (group: string): Promise<number> => {
-    const { groups } = await admin.describeGroups([group], { timeout: TIMEOUT_MS });
-    const [description] = groups;
-    if (!description || description.error) {
-      throw new Error(`Cannot describe group ${group}: ${description?.error?.message}`);
-    }
-    return description.members.length;
+  // Not describeGroups: in version 1.11.1 it crashes the process when the broker answers late.
+  const isInUse = async (group: string): Promise<boolean> => {
+    const { groups, errors } = await admin.listGroups({ timeout: TIMEOUT_MS });
+    // The list can be incomplete, and a missing group would look unused.
+    if (errors.length > 0) throw new Error(`Cannot list the groups: ${errors[0]?.message}`);
+    const state = groups.find(({ groupId }) => groupId === group)?.state;
+    const { EMPTY, DEAD } = kafkaClient.KafkaJS.ConsumerGroupStates;
+    return state !== undefined && state !== EMPTY && state !== DEAD;
   };
 
   const watermarks = async (topic: string) => {
@@ -62,7 +55,7 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
   };
 
   return {
-    memberCount,
+    isInUse,
 
     async endOffsets() {
       const offsets: Offsets = {};
@@ -73,38 +66,11 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
       return offsets;
     },
 
-    async progress(group) {
-      const fetched = await admin.fetchOffsets({
-        groupId: group,
-        topics: [...dirtyTopics],
-        timeout: TIMEOUT_MS,
-      });
-      const committed = new Map<string, bigint>();
-      for (const { topic, partitions } of fetched) {
-        for (const { partition, offset, error } of partitions) {
-          if (error) throw new Error(`Cannot read the offsets of ${group}: ${error.message}`);
-          // A negative offset means that there is none.
-          if (BigInt(offset) >= 0n) committed.set(`${topic}/${partition}`, BigInt(offset));
-        }
-      }
-      const progress: PartitionProgress[] = [];
-      for (const topic of dirtyTopics) {
-        for (const { partition, low, high } of await watermarks(topic)) {
-          progress.push({
-            topic,
-            partition: String(partition),
-            low: BigInt(low),
-            high: BigInt(high),
-            committed: committed.get(`${topic}/${partition}`) ?? null,
-          });
-        }
-      }
-      return progress;
-    },
+    progress: (group) => reader.progress(group, dirtyTopics),
 
     async commit(group, offsets) {
       // Redpanda lets an outsider overwrite the offsets of a group that is in use.
-      if ((await memberCount(group)) > 0) {
+      if (await isInUse(group)) {
         throw new Error(`Refusing to set the offsets of ${group}: something is consuming with it`);
       }
       // The admin client cannot set offsets. A consumer that never subscribes can, and it does
@@ -135,7 +101,9 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
       }
     },
 
-    close: () => admin.disconnect(),
+    async close() {
+      await Promise.all([admin.disconnect(), reader.close()]);
+    },
   };
 }
 

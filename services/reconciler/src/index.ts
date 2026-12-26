@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { DirtyMessage } from "@searchsync/contracts";
 import {
   findDifferences,
@@ -8,6 +9,8 @@ import {
   readParkedIds,
   waitUntilCaughtUp,
 } from "@searchsync/reindexer";
+import { removeOldTombstones } from "@searchsync/search";
+import { readDocuments } from "@searchsync/versioning";
 import { scanIndex } from "./scan.ts";
 import { raiseSequence } from "./sequence.ts";
 
@@ -23,7 +26,11 @@ export interface ReconcileOptions {
   /** Rest between pages, to stay out of the way of real work. */
   pauseMs?: number;
   catchUpTimeoutMs?: number;
+  /** Tombstones older than this are removed. */
+  tombstoneAgeMs?: number;
 }
+
+const WEEK_MS = 7 * 24 * 3_600_000;
 
 export interface ReconcileResult {
   index: string;
@@ -33,6 +40,7 @@ export interface ReconcileResult {
   suspects: number;
   drift: number;
   repaired: number;
+  tombstonesRemoved: number;
 }
 
 /** Checks every index that is kept up to date, once. */
@@ -82,6 +90,11 @@ async function reconcileIndex(
 
   const drift = await confirm(deps, build, suspects, options);
   const repaired = drift.size === 0 ? 0 : await repair(deps, build, drift, options);
+  const tombstonesRemoved = await removeOldTombstones(
+    search,
+    index,
+    options.tombstoneAgeMs ?? WEEK_MS,
+  );
   const result = {
     index,
     products,
@@ -89,6 +102,7 @@ async function reconcileIndex(
     suspects: suspects.size,
     drift: drift.size,
     repaired,
+    tombstonesRemoved,
   };
   log(drift.size === 0 ? "info" : "warn", "Reconciled", result);
   return result;
@@ -102,12 +116,19 @@ async function confirm(
   options: ReconcileOptions,
 ): Promise<Map<string, string>> {
   if (suspects.size === 0) return new Map();
+  const before = await readDocuments(deps.pool, [...suspects]);
   await deps.changesDelivered();
   await waitForIndexer(deps, build, options);
   // Parked documents are known to differ, and are reported on their own.
   const parked = new Set(await readParkedIds(deps.pool, build.index));
   const ids = [...suspects].filter((id) => !parked.has(id));
-  return findDifferences(deps.pool, deps.search, build.index, ids);
+  const differences = await findDifferences(deps.pool, deps.search, build.index, ids);
+  // A product that changed since the wait began may just be in flight again. The next pass sees it.
+  const after = await readDocuments(deps.pool, [...differences.keys()]);
+  for (const id of differences.keys()) {
+    if (!isDeepStrictEqual(before.get(id), after.get(id))) differences.delete(id);
+  }
+  return differences;
 }
 
 async function repair(

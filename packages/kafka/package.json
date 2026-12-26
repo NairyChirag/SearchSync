@@ -1,0 +1,13 @@
+{
+  "name": "@searchsync/kafka",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@confluentinc/kafka-javascript": "1.11.1",
+    "@searchsync/contracts": "0.0.0"
+  }
+}

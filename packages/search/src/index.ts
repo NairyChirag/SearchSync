@@ -5,6 +5,7 @@ import productsV1 from "../../contracts/opensearch/products_v1.json" with { type
 import { classifyItem, isIndexClosed, isIndexMissing, type WriteOutcome } from "./outcome.ts";
 
 export type { WriteOutcome } from "./outcome.ts";
+export { removeOldTombstones } from "./tombstones.ts";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 // How long OpenSearch waits for an unavailable shard. Shorter than the request timeout, so that
@@ -42,6 +43,14 @@ export async function bulkWrite(
   if (writes.length === 0) return [];
 
   const response = await sendBulk(client, index, writes);
+  if ("tooLarge" in response && response.tooLarge !== undefined) {
+    if (writes.length === 1) return [{ kind: "rejected", reason: response.tooLarge }];
+    const middle = Math.ceil(writes.length / 2);
+    return [
+      ...(await bulkWrite(client, index, writes.slice(0, middle))),
+      ...(await bulkWrite(client, index, writes.slice(middle))),
+    ];
+  }
   if ("throttled" in response) {
     return writes.map(() => ({ kind: "retry", throttled: true, reason: response.throttled }));
   }
@@ -49,6 +58,10 @@ export async function bulkWrite(
     const item = response.items[position]?.index;
     if (!item) throw new Error(`The bulk response has no result for product ${write.productId}`);
     if (isIndexMissing(item)) throw new IndexMissingError(`Index ${index} does not exist`);
+    // A setup mistake, not a bad document: parking every product would hide it.
+    if (item.error?.reason?.includes("no write index is defined")) {
+      throw new Error(`${index} is an alias, not an index`);
+    }
     if (isIndexClosed(item)) throw new SearchUnavailableError(`Index ${index} is closed`);
     if (item._index !== index) throw new Error(`${index} is an alias of ${item._index}`);
     return classifyItem(item);
@@ -72,6 +85,9 @@ async function sendBulk(client: Client, index: string, writes: readonly Versione
     // The cluster is up but overloaded, so callers must slow down, just as for item 429s.
     if (error instanceof errors.ResponseError && error.statusCode === 429) {
       return { throttled: error.message };
+    }
+    if (error instanceof errors.ResponseError && error.statusCode === 413) {
+      return { tooLarge: `The document is too large: ${error.message}` };
     }
     if (isUnavailable(error)) {
       throw new SearchUnavailableError(`OpenSearch is unavailable: ${error.message}`, {
@@ -100,11 +116,13 @@ export async function createProductIndex(client: Client, index: string): Promise
 
 /** Points the search alias at one index in a single atomic call. The alias hides tombstones. */
 export async function pointAliasAt(client: Client, index: string): Promise<void> {
+  // By name, because a wildcard skips closed indexes, and then the alias would stay on them.
+  const holders = (await aliasHolders(client)).filter((holder) => holder !== index);
   await client.indices.updateAliases(
     {
       body: {
         actions: [
-          { remove: { index: "*", alias: SEARCH_ALIAS, must_exist: false } },
+          ...holders.map((holder) => ({ remove: { index: holder, alias: SEARCH_ALIAS } })),
           {
             add: {
               index,
@@ -119,4 +137,15 @@ export async function pointAliasAt(client: Client, index: string): Promise<void>
     },
     { requestTimeout: ADMIN_TIMEOUT_MS },
   );
+}
+
+/** Every index with the search alias, closed ones included. */
+async function aliasHolders(client: Client): Promise<string[]> {
+  try {
+    const { body } = await client.indices.getAlias({ name: SEARCH_ALIAS, expand_wildcards: "all" });
+    return Object.keys(body);
+  } catch (error) {
+    if (error instanceof errors.ResponseError && error.statusCode === 404) return [];
+    throw error;
+  }
 }

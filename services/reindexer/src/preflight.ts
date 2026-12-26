@@ -1,8 +1,9 @@
 import { indexerGroup, REPLICATION_SLOT, topics } from "@searchsync/contracts";
+import type { PartitionProgress } from "@searchsync/kafka";
 import type { Pool } from "pg";
 import { type IndexBuild, readBuilds } from "./builds.ts";
 import type { ReindexDeps } from "./deps.ts";
-import { dirtyTopics, type PartitionProgress } from "./topics.ts";
+import { dirtyTopics } from "./topics.ts";
 
 /** Products per second. An assumption, a fifth of the guess in docs/DESIGN.md. */
 const EXPECTED_RATE = 1_000;

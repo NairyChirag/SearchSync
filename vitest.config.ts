@@ -2,6 +2,8 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    // The integration tests start many databases. More at once only makes them time out.
+    maxWorkers: 3,
     projects: [
       {
         test: {

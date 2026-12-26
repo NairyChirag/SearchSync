@@ -16,6 +16,7 @@ beforeAll(async () => {
   url = container.getConnectionUri();
   await migrate(url);
   pool = createPool(url);
+  await pool.query("DROP FUNCTION refuse_truncate() CASCADE");
 });
 
 afterAll(async () => {

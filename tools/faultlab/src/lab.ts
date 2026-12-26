@@ -1,0 +1,260 @@
+import { execFile } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
+import kafkaClient, { type KafkaJS } from "@confluentinc/kafka-javascript";
+import type { Client } from "@opensearch-project/opensearch";
+import { compare } from "@searchsync/compare";
+import {
+  type Config,
+  cdcTopic,
+  DIRTY_BULK,
+  DIRTY_LIVE,
+  indexerGroup,
+  REPLICATION_SLOT,
+  ROUTER_GROUP,
+  SEARCH_ALIAS,
+  tableNames,
+} from "@searchsync/contracts";
+import { createPool } from "@searchsync/db";
+import {
+  createDirtyPublisher,
+  createLagReader,
+  createLog,
+  type DirtyPublisher,
+  type LagReader,
+} from "@searchsync/kafka";
+import { createSearchClient } from "@searchsync/search";
+import type { Pool } from "pg";
+import { Traffic } from "./traffic.ts";
+
+const run = promisify(execFile);
+const repositoryRoot = new URL("../../../", import.meta.url);
+
+/** The running Compose stack, and what the scenarios need to break and check it. */
+export class Lab {
+  readonly pool: Pool;
+  readonly search: Client;
+  readonly #kafka: KafkaJS.Kafka;
+  readonly #admin: KafkaJS.Admin;
+  readonly publisher: DirtyPublisher;
+  readonly #lagReader: LagReader;
+  readonly #startedAt = Date.now();
+
+  private constructor(
+    config: Config,
+    publisher: DirtyPublisher,
+    kafka: KafkaJS.Kafka,
+    admin: KafkaJS.Admin,
+    lagReader: LagReader,
+  ) {
+    this.pool = createPool(config.DATABASE_URL);
+    this.search = createSearchClient(config.OPENSEARCH_URL);
+    this.publisher = publisher;
+    this.#kafka = kafka;
+    this.#admin = admin;
+    this.#lagReader = lagReader;
+  }
+
+  static async connect(config: Config): Promise<Lab> {
+    const kafka = new kafkaClient.KafkaJS.Kafka({
+      kafkaJS: { brokers: [config.KAFKA_BROKERS], logLevel: kafkaClient.KafkaJS.logLevel.NOTHING },
+    });
+    const admin = kafka.admin();
+    await admin.connect();
+    const log = createLog("faultlab");
+    const publisher = await createDirtyPublisher(config.KAFKA_BROKERS, log);
+    const lagReader = createLagReader(config.KAFKA_BROKERS);
+    return new Lab(config, publisher, kafka, admin, lagReader);
+  }
+
+  async close(): Promise<void> {
+    await Promise.all([
+      this.pool.end(),
+      this.search.close(),
+      this.publisher.close(),
+      this.#admin.disconnect(),
+      this.#lagReader.close(),
+    ]);
+  }
+
+  note(message: string): void {
+    const seconds = String(Math.round((Date.now() - this.#startedAt) / 1000)).padStart(4);
+    console.log(`${seconds} s  ${message}`);
+  }
+
+  async compose(...args: string[]): Promise<string> {
+    return this.composeWith({}, ...args);
+  }
+
+  /** With extra variables for compose.yaml. */
+  async composeWith(variables: Record<string, string>, ...args: string[]): Promise<string> {
+    const { stdout } = await run("docker", ["compose", ...args], {
+      cwd: repositoryRoot,
+      env: { ...process.env, ...variables },
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return stdout;
+  }
+
+  async docker(...args: string[]): Promise<void> {
+    await run("docker", args);
+  }
+
+  /** Starts a command line tool of this repository. Rejects if it exits with an error. */
+  async tool(script: string, args: string[] = [], signal?: AbortSignal): Promise<string> {
+    const { stdout } = await run(process.execPath, [script, ...args], {
+      cwd: repositoryRoot,
+      maxBuffer: 64 * 1024 * 1024,
+      killSignal: "SIGKILL",
+      ...(signal && { signal }),
+    });
+    return stdout;
+  }
+
+  /** Runs random writes while `during` runs, and returns how many transactions committed. */
+  async withTraffic(perSecond: number, during: () => Promise<void>): Promise<number> {
+    const traffic = new Traffic(this.pool, perSecond);
+    traffic.start();
+    try {
+      await during();
+    } finally {
+      await traffic.stop();
+    }
+    this.note(`${traffic.committed} transactions committed`);
+    return traffic.committed;
+  }
+
+  async liveIndex(): Promise<string> {
+    const { body } = await this.search.indices.getAlias({ name: SEARCH_ALIAS });
+    const [index, ...others] = Object.keys(body);
+    if (!index || others.length > 0) throw new Error("The alias must point at one index");
+    return index;
+  }
+
+  async count(sql: string, values: unknown[] = []): Promise<number> {
+    const { rows } = await this.pool.query<{ n: string }>(
+      `SELECT count(*) AS n FROM ${sql}`,
+      values,
+    );
+    return Number(rows[0]?.n);
+  }
+
+  /** Waits until every stage is empty, first to last. Writes must have stopped. */
+  async drain(timeoutMs = 900_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    const { rows } = await this.pool.query<{ lsn: string }>("SELECT pg_current_wal_lsn() AS lsn");
+    const index = await this.liveIndex();
+    const cdc = tableNames.map(cdcTopic);
+    const stages: [string, () => Promise<number>][] = [
+      [
+        "Debezium",
+        async () => {
+          const slots =
+            "pg_replication_slots WHERE slot_name = $1 AND confirmed_flush_lsn >= $2::pg_lsn";
+          return 1 - (await this.count(slots, [REPLICATION_SLOT, rows[0]?.lsn]));
+        },
+      ],
+      ["router", () => this.lag(ROUTER_GROUP, cdc)],
+      ["fan-out", () => this.count("pipeline.fanout_job WHERE finished_at IS NULL")],
+      ["indexer", () => this.lag(indexerGroup(index), [DIRTY_LIVE, DIRTY_BULK])],
+    ];
+    for (const [name, remaining] of stages) {
+      let left = await remaining().catch(() => Number.NaN);
+      while (left !== 0) {
+        if (Date.now() > deadline) throw new Error(`${name} still has ${left} to do`);
+        await sleep(500);
+        left = await remaining().catch(() => Number.NaN);
+      }
+    }
+  }
+
+  async lag(group: string, topics: string[]): Promise<number> {
+    const lags = await this.#lagReader.read(group, topics);
+    return [...lags.values()].reduce((sum, messages) => sum + messages, 0);
+  }
+
+  /** Changes one product and returns how many milliseconds later a search finds the change. */
+  async timeToSearch(timeoutMs = 120_000): Promise<number> {
+    const startedAt = Date.now();
+    const title = `Probe ${startedAt}`;
+    const { rows } = await this.pool.query<{ id: string }>(
+      "UPDATE product SET title = $1 WHERE id = (SELECT id FROM product ORDER BY random() LIMIT 1) RETURNING id",
+      [title],
+    );
+    const id = rows[0]?.id as string;
+    const filter = [{ term: { product_id: id } }];
+    while (Date.now() - startedAt < timeoutMs) {
+      const { body } = await this.search.search({
+        index: SEARCH_ALIAS,
+        body: { size: 1, _source: ["title"], query: { bool: { filter } } },
+      });
+      if ((body.hits.hits[0]?._source as { title?: string } | undefined)?.title === title) {
+        return Date.now() - startedAt;
+      }
+      await sleep(50);
+    }
+    throw new Error(`A change was not searchable after ${timeoutMs / 1000} s`);
+  }
+
+  /** Waits until Prometheus fires an alert. */
+  async waitForAlert(name: string, timeoutMs = 120_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const response = await fetch("http://127.0.0.1:19090/api/v1/alerts");
+      const { data } = (await response.json()) as {
+        data: { alerts: { state: string; labels: { alertname: string } }[] };
+      };
+      if (data.alerts.some((a) => a.labels.alertname === name && a.state === "firing")) {
+        this.note(`Alert ${name} fires`);
+        return;
+      }
+      await sleep(1_000);
+    }
+    throw new Error(`Alert ${name} did not fire`);
+  }
+
+  /** The end of every scenario: nothing may differ, except documents that must be parked. */
+  async expectConverged(expectedParked = 0): Promise<void> {
+    // The canary never stops writing, and only a quiet system can be compared exactly.
+    await this.compose("stop", "monitor");
+    try {
+      await this.#compareAll(expectedParked);
+    } finally {
+      await this.compose("up", "-d", "--no-deps", "monitor");
+    }
+  }
+
+  async #compareAll(expectedParked: number): Promise<void> {
+    await this.drain();
+    const index = await this.liveIndex();
+    const parked = await this.count("pipeline.parked_document WHERE index_name = $1", [index]);
+    if (parked !== expectedParked) throw new Error(`${parked} parked, expected ${expectedParked}`);
+    const result = await compare(this.pool, this.search, index);
+    this.note(`${result.products} products compared, ${result.differenceCount} differences`);
+    if (result.differenceCount !== expectedParked) {
+      throw new Error(`Diverged: ${JSON.stringify(result.examples.slice(0, 5))}`);
+    }
+  }
+
+  /** Reads all messages of a topic that exist now. */
+  async readAll(topic: string): Promise<{ key: string; value: string }[]> {
+    const ends = await this.#admin.fetchTopicOffsets(topic);
+    const expected = ends.reduce((sum, { high, low }) => sum + Number(high) - Number(low), 0);
+    const messages: { key: string; value: string }[] = [];
+    if (expected === 0) return messages;
+    const consumer = this.#kafka.consumer({
+      kafkaJS: { groupId: `faultlab-${Date.now()}`, fromBeginning: true, autoCommit: false },
+    });
+    await consumer.connect();
+    await consumer.subscribe({ topic });
+    await consumer.run({
+      eachMessage: async ({ message }) => {
+        messages.push({ key: String(message.key), value: String(message.value) });
+      },
+    });
+    const deadline = Date.now() + 60_000;
+    while (messages.length < expected && Date.now() < deadline) await sleep(100);
+    await consumer.disconnect();
+    return messages;
+  }
+}

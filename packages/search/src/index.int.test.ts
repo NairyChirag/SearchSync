@@ -11,6 +11,7 @@ import {
   createSearchClient,
   IndexMissingError,
   pointAliasAt,
+  removeOldTombstones,
   SearchUnavailableError,
 } from "./index.ts";
 
@@ -156,6 +157,47 @@ describe("createProductIndex", () => {
   });
 });
 
+describe("removeOldTombstones", () => {
+  const DAY_MS = 24 * 3_600_000;
+  const tombstone = (id: string, ageDays: number, version = "5"): VersionedWrite => ({
+    productId: id,
+    version,
+    document: {
+      product_id: id,
+      deleted: true,
+      deleted_at: new Date(Date.now() - ageDays * DAY_MS).toISOString(),
+    },
+  });
+  const ids = async (index: string) => {
+    await client.indices.refresh({ index });
+    const { body } = await client.search({ index, size: 1000, _source: false });
+    return body.hits.hits.map((hit) => hit._id).sort();
+  };
+
+  test("removes only tombstones past the age, over several pages", async () => {
+    const index = await newIndex();
+    const old = Array.from({ length: 700 }, (_, i) => tombstone(`${i + 1000}`, 8));
+    const product = { productId: "3", version: "5", document: live("3") };
+    await bulkWrite(client, index, [...old, tombstone("1", 6), product]);
+    expect(await removeOldTombstones(client, index, 7 * DAY_MS)).toBe(700);
+    expect(await ids(index)).toEqual(["1", "3"]);
+    expect(await removeOldTombstones(client, index, 7 * DAY_MS)).toBe(0);
+  });
+
+  test("keeps a product that was recreated after the tombstone was found", async () => {
+    const index = await newIndex();
+    await bulkWrite(client, index, [tombstone("1", 8), tombstone("2", 8)]);
+    // Recreates product 1 between the search and the delete.
+    const racing = Object.create(client) as Client;
+    racing.bulk = (async (...args: Parameters<Client["bulk"]>) => {
+      await bulkWrite(client, index, [{ productId: "1", version: "6", document: live("1") }]);
+      return client.bulk(...args);
+    }) as unknown as Client["bulk"];
+    expect(await removeOldTombstones(racing, index, 7 * DAY_MS)).toBe(1);
+    expect(await ids(index)).toEqual(["1"]);
+  });
+});
+
 describe("pointAliasAt", () => {
   const aliasHolders = async () =>
     Object.keys((await client.indices.getAlias({ name: SEARCH_ALIAS })).body);
@@ -182,6 +224,15 @@ describe("pointAliasAt", () => {
     await pointAliasAt(client, second);
     expect(await aliasHolders()).toEqual([second]);
     expect(await searchIds()).toEqual(["3"]);
+  });
+
+  test("takes the alias away from a closed index too", async () => {
+    const [first, second] = [await newIndex(), await newIndex()];
+    await pointAliasAt(client, first);
+    await client.indices.close({ index: first });
+    await pointAliasAt(client, second);
+    const { body } = await client.indices.getAlias({ name: SEARCH_ALIAS, expand_wildcards: "all" });
+    expect(Object.keys(body)).toEqual([second]);
   });
 
   test("makes OpenSearch itself refuse writes through the alias", async () => {

@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   CDC_PREFIX,
   CONNECTOR_NAME,
@@ -7,7 +8,7 @@ import {
   type TableName,
   tableNames,
 } from "@searchsync/contracts";
-import { waitFor } from "./wait.ts";
+import { reason, waitFor } from "./wait.ts";
 
 const keyColumns: Record<TableName, string> = {
   seller: "id",
@@ -55,8 +56,15 @@ export const connectorConfig: Record<string, string> = {
   "decimal.handling.mode": "string",
   "tombstones.on.delete": "false",
 
+  // By default a TRUNCATE is skipped silently. The router has to see it, so that it can stop.
+  "skipped.operations": "none",
+
   // Lets the slot move forward, and WAL be removed, while only other tables change.
   "heartbeat.interval.ms": "10000",
+  "heartbeat.action.query": "UPDATE pipeline.heartbeat SET beat_at = now() WHERE id = 1",
+
+  // Dirty messages never use these. Leaving them out keeps events small, whatever their length.
+  "column.exclude.list": "public.product.title,public.product.description",
 
   // Stop on an event that cannot be handled. Skipping it would lose a change.
   "errors.tolerance": "none",
@@ -95,9 +103,25 @@ const SETTLED_POLLS = 4;
 /** Creates or updates the connector, and waits until its task runs and has stored an offset. */
 export async function registerConnector(connectUrl: string): Promise<void> {
   const path = `/connectors/${CONNECTOR_NAME}`;
-  await request(connectUrl, "PUT", `${path}/config`, connectorConfig);
+  const exists = await connectorExists(connectUrl);
+  const { name: _, ...current } = exists
+    ? ((await request(connectUrl, "GET", `${path}/config`)) as Record<string, string>)
+    : {};
+  const before = exists
+    ? ((await request(connectUrl, "GET", `${path}/status`)) as ConnectorStatus)
+    : undefined;
+  // Only what is needed: a worker can keep streaming and yet be unable to save a change.
+  if (!isDeepStrictEqual(current, connectorConfig)) {
+    await request(connectUrl, "PUT", `${path}/config`, connectorConfig);
+  }
+  // Recovery stops the connector, and a new config does not start it again.
+  if (before?.connector.state === "STOPPED" || before?.connector.state === "PAUSED") {
+    await request(connectUrl, "PUT", `${path}/resume`);
+  }
   // An unchanged config does not restart a task that failed earlier. This does, and only that.
-  await request(connectUrl, "POST", `${path}/restart?includeTasks=true&onlyFailed=true`);
+  if (before && findFailure(before)) {
+    await request(connectUrl, "POST", `${path}/restart?includeTasks=true&onlyFailed=true`);
+  }
 
   let previous = "";
   let repeats = 0;
@@ -118,28 +142,65 @@ export async function registerConnector(connectUrl: string): Promise<void> {
   // creates a new slot, and as Connect starts before setup does, setup could not tell. The first
   // heartbeat stores an offset, even if no row changes.
   await waitFor("First offset of the connector", async () => {
-    const { offsets } = (await request(connectUrl, "GET", `${path}/offsets`)) as {
-      offsets: unknown[];
-    };
-    if (offsets.length === 0) throw new Error("none stored yet");
+    if ((await readStoredLsn(connectUrl)) === undefined) throw new Error("none stored yet");
   });
 }
 
+/** The WAL position that Connect has stored, or undefined if there is none. */
+export async function readStoredLsn(connectUrl: string): Promise<string | undefined> {
+  if (!(await connectorExists(connectUrl))) return undefined;
+  const { offsets } = (await request(
+    connectUrl,
+    "GET",
+    `/connectors/${CONNECTOR_NAME}/offsets`,
+  )) as { offsets: { offset: { lsn?: number } }[] };
+  const lsn = offsets[0]?.offset.lsn;
+  return lsn === undefined ? undefined : String(lsn);
+}
+
+const connectorExists = async (connectUrl: string): Promise<boolean> =>
+  ((await request(connectUrl, "GET", "/connectors")) as string[]).includes(CONNECTOR_NAME);
+
+/** Stops the connector and forgets its position. Does nothing if there is no connector. */
+export async function forgetPosition(connectUrl: string): Promise<void> {
+  if (!(await connectorExists(connectUrl))) return;
+  const path = `/connectors/${CONNECTOR_NAME}`;
+  await request(connectUrl, "PUT", `${path}/stop`);
+  await waitFor(`Connector ${CONNECTOR_NAME} to stop`, async () => {
+    const status = (await request(connectUrl, "GET", `${path}/status`)) as ConnectorStatus;
+    if (status.connector.state !== "STOPPED" || status.tasks.length > 0) {
+      throw new Error(`it is ${status.connector.state} with ${status.tasks.length} tasks`);
+    }
+  });
+  await request(connectUrl, "DELETE", `${path}/offsets`);
+}
+
+/** Every request here can safely be repeated. */
 async function request(
   connectUrl: string,
   method: string,
   path: string,
   body?: unknown,
 ): Promise<unknown> {
-  const deadline = Date.now() + 60_000;
+  const deadline = Date.now() + 120_000;
   for (;;) {
-    const response = await fetch(new URL(path, connectUrl), {
-      method,
-      headers: { "content-type": "application/json" },
-      body: body === undefined ? null : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
-    });
-    const text = await response.text();
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(new URL(path, connectUrl), {
+        method,
+        headers: { "content-type": "application/json" },
+        body: body === undefined ? null : JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      });
+      text = await response.text();
+    } catch (error) {
+      // Connect can stall for a while after Kafka was away.
+      const timedOut = error instanceof Error && error.name === "TimeoutError";
+      if (timedOut && Date.now() < deadline) continue;
+      const hint = timedOut ? ". Kafka Connect is stuck, restart it (docs/RUNBOOK.md)" : "";
+      throw new Error(`${method} ${path} failed: ${reason(error)}${hint}`, { cause: error });
+    }
     if (response.ok) return text === "" ? undefined : JSON.parse(text);
     // Connect answers 409 while it rebalances, as it does just after a start or a new connector.
     if (response.status !== 409 || Date.now() > deadline) {

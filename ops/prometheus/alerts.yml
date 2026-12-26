@@ -1,0 +1,74 @@
+# Every alert links to its entry in docs/RUNBOOK.md.
+groups:
+  - name: searchsync
+    rules:
+      - alert: SearchStale
+        expr: "searchsync_canary_waiting_seconds > 60"
+        for: 0s
+        labels: { severity: critical }
+        annotations:
+          summary: "A change has not been searchable for {{ $value | humanizeDuration }}"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#searchstale
+      - alert: SlotLost
+        expr: "searchsync_slot_healthy == 0"
+        for: 10s
+        labels: { severity: critical }
+        annotations:
+          summary: "The replication slot is gone or lost WAL, so changes were missed"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#slotlost
+      - alert: SlotLag
+        expr: "searchsync_slot_lag_bytes > 1e9 or (searchsync_slot_active == 0 and searchsync_slot_lag_bytes > 1e6)"
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "Postgres keeps {{ $value | humanize1024 }}B of WAL that Debezium has not read"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#slotlag
+      - alert: ConnectorDown
+        expr: 'searchsync_connector_running == 0 or searchsync_source_up{source="connect"} == 0'
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Debezium is not running"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#connectordown
+      - alert: ConsumerStuck
+        expr: "searchsync_consumer_lag_messages > 0 and deriv(searchsync_consumer_lag_messages[10m]) >= 0"
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.group }} is not catching up on {{ $labels.topic }}"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#consumerstuck
+      - alert: DocumentsParked
+        expr: "searchsync_parked_documents > 0"
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.index }} refuses {{ $value }} documents"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#documentsparked
+      - alert: DriftFound
+        expr: "increase(searchsync_drift_found[1h]) > 0 or searchsync_drift_open > 0"
+        for: 0s
+        labels: { severity: warning }
+        annotations:
+          summary: "The reconciler found documents that differ from Postgres"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#driftfound
+      - alert: OpenSearchOverloaded
+        expr: "sum by (index) (rate(searchsync_throttled_requests_total[2m])) > 0.1"
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "OpenSearch refuses requests for {{ $labels.index }}"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#opensearchoverloaded
+      - alert: IndexerDown
+        expr: 'absent(up{job="indexer"} == 1)'
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "No indexer is running"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#indexerdown
+      - alert: MonitorBlind
+        expr: 'up{job="monitor"} == 0 or searchsync_source_up == 0'
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "The monitor cannot read {{ $labels.source }}"
+          runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#monitorblind

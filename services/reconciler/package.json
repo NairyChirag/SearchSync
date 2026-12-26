@@ -5,5 +5,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@searchsync/search": "0.0.0",
+    "@searchsync/versioning": "0.0.0"
   }
 }
