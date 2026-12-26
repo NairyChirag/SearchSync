@@ -12,7 +12,10 @@ const MIGRATION_LOCK = 7_326_001;
 /** Pool for the primary. bigint columns come back as strings, never rounded. */
 export function createPool(databaseUrl: string): Pool {
   // Strings are pg's default for bigint, so there is no type parser to set.
-  return new Pool({ connectionString: databaseUrl });
+  const pool = new Pool({ connectionString: databaseUrl });
+  // The pool replaces a lost idle connection by itself, but without a listener the process ends.
+  pool.on("error", (error) => console.error("Lost an idle Postgres connection:", error.message));
+  return pool;
 }
 
 /**

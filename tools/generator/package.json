@@ -7,6 +7,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@searchsync/contracts": "0.0.0",
     "@searchsync/db": "0.0.0",
     "pg": "8.23.1",
     "pg-copy-streams": "7.0.0"
