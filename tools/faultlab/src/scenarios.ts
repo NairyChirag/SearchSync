@@ -12,6 +12,8 @@ export interface Scenario {
   /** How long the fault lasts, in seconds: in a quick run, and as the spec asks. */
   seconds: { quick: number; full: number };
   run(lab: Lab, seconds: number): Promise<void>;
+  /** Needs the three OpenSearch nodes of compose.cluster.yaml. */
+  cluster?: true;
 }
 
 const RATE = 50;
@@ -149,6 +151,53 @@ export const scenarios: Scenario[] = [
         await lab.compose("up", "-d", "--no-deps", "indexer");
         await lab.compose("rm", "-sf", "chaos-proxy");
       }
+      await lab.expectConverged();
+    },
+  },
+  {
+    id: 5,
+    name: "One OpenSearch node lost out of 3",
+    seconds: { quick: 40, full: 300 },
+    cluster: true,
+    async run(lab, seconds) {
+      const waitForGreen = () =>
+        lab.search.cluster.health(
+          { wait_for_status: "green", wait_for_nodes: "3", timeout: "120s" },
+          { requestTimeout: 130_000 },
+        );
+      await waitForGreen();
+      const probes: number[] = [];
+      const searches: { at: number; ok: boolean }[] = [];
+      let lostAt = 0;
+      let stop = false;
+      const searching = (async () => {
+        while (!stop) {
+          const at = Date.now();
+          const ok = await fetch("http://127.0.0.1:13002/search?q=speaker").then(
+            (response) => response.ok,
+            () => false,
+          );
+          searches.push({ at, ok });
+          await sleep(20);
+        }
+      })();
+      await lab.withTraffic(RATE, async () => {
+        await sleep(3_000);
+        lostAt = Date.now();
+        await lab.compose("kill", "-s", "KILL", "opensearch-2");
+        while (Date.now() - lostAt < seconds * 1000) probes.push(await lab.timeToSearch());
+        await lab.compose("up", "-d", "--no-deps", "opensearch-2");
+        const { body } = await waitForGreen();
+        if (body.timed_out) throw new Error("The lost node did not recover");
+      });
+      stop = true;
+      await searching;
+      const failed = searches.filter(({ ok }) => !ok);
+      const last = Math.max(0, ...failed.map(({ at }) => at - lostAt));
+      lab.note(`${failed.length} of ${searches.length} searches failed, the last after ${last} ms`);
+      lab.note(`Changes searchable after ${summary(probes)}`);
+      // OpenSearch needs a moment to notice that a node is gone.
+      if (last > 30_000) throw new Error("Searches kept failing");
       await lab.expectConverged();
     },
   },

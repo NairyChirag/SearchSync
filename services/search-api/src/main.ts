@@ -3,7 +3,7 @@ import { createSearchClient } from "@searchsync/search";
 import { buildApp } from "./app.ts";
 
 const config = loadConfig();
-const client = createSearchClient(config.OPENSEARCH_URL);
+const client = createSearchClient(config.OPENSEARCH_URL, { retries: 1 });
 const app = buildApp(client, { logger: true });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

@@ -14,9 +14,18 @@ const SHARD_TIMEOUT = "10s";
 // Changes to indices and aliases go through the cluster manager, which has its own 30 s limits.
 const ADMIN_TIMEOUT_MS = 90_000;
 
-/** Never retries by itself: callers decide when to retry and must see every 429. */
-export function createSearchClient(url: string): Client {
-  return new Client({ node: url, maxRetries: 0, requestTimeout: REQUEST_TIMEOUT_MS });
+/**
+ * `urls` can name several nodes with commas in between, and requests then take turns.
+ *
+ * Does not retry by default: callers decide when to retry and must see every 429. With `retries`,
+ * a request that cannot reach a node goes to another one.
+ */
+export function createSearchClient(urls: string, { retries = 0 } = {}): Client {
+  return new Client({
+    nodes: urls.split(","),
+    maxRetries: retries,
+    requestTimeout: REQUEST_TIMEOUT_MS,
+  });
 }
 
 /** The cluster cannot be reached, or failed the request as a whole. Pause; never park. */

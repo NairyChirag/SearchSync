@@ -8,9 +8,15 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: { full: { type: "boolean", default: false } },
 });
-const chosen = scenarios.filter(
-  ({ id }) => positionals.length === 0 || positionals.includes(`${id}`),
+// Fault 5 needs COMPOSE_FILE=compose.yaml:compose.cluster.yaml, for this and for starting the stack.
+const cluster = process.env.COMPOSE_FILE?.includes("compose.cluster.yaml") === true;
+const chosen = scenarios.filter((scenario) =>
+  positionals.length === 0 ? cluster || !scenario.cluster : positionals.includes(`${scenario.id}`),
 );
+if (!cluster && chosen.some((scenario) => scenario.cluster)) {
+  console.error("Fault 5 needs three nodes: export COMPOSE_FILE=compose.yaml:compose.cluster.yaml");
+  process.exit(2);
+}
 if (chosen.length === 0 || (positionals.length > 0 && chosen.length < positionals.length)) {
   console.error("Usage: npm run fault -- [number ...] [--full]");
   for (const { id, name } of scenarios) console.error(`  ${id}  ${name}`);

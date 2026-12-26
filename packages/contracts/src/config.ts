@@ -15,7 +15,11 @@ const configSchema = z.object({
   DATABASE_URL: z.string().default("postgres://searchsync:searchsync@127.0.0.1:15432/searchsync"),
   KAFKA_BROKERS: z.string().default("127.0.0.1:19092"),
   CONNECT_URL: z.url().default("http://127.0.0.1:18083"),
-  OPENSEARCH_URL: z.url().default("http://127.0.0.1:19200"),
+  /** One address, or several of the same cluster with commas in between. */
+  OPENSEARCH_URL: z
+    .string()
+    .refine((list) => list.split(",").every((url) => URL.canParse(url)), "must be a list of URLs")
+    .default("http://127.0.0.1:19200"),
   WRITE_API_PORT: z.coerce.number().int().default(13001),
   /** Where a service offers its metrics. Without it, most services offer none. */
   METRICS_PORT: z.coerce.number().int().optional(),
