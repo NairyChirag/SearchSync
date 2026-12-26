@@ -188,7 +188,7 @@ describe("deletes", () => {
 });
 
 describe("replication", () => {
-  test("the publication contains exactly the four domain tables", async () => {
+  test("the publication contains exactly the four domain tables and the heartbeat", async () => {
     const { pool } = await postgres.migratedDatabase();
 
     const { rows } = await pool.query<{ table: string }>(
@@ -198,8 +198,20 @@ describe("replication", () => {
     );
 
     const published = rows.map(({ table }) => table).sort();
-    expect(published).toEqual(tableNames.map((table) => `public.${table}`).sort());
+    expect(published).toEqual(
+      ["pipeline.heartbeat", ...tableNames.map((table) => `public.${table}`)].sort(),
+    );
   });
+
+  test.each(tableNames)(
+    "TRUNCATE is refused on %s, because nobody downstream would see it",
+    async (table) => {
+      const { pool } = await postgres.migratedDatabase();
+      await expect(pool.query(`TRUNCATE ${table} CASCADE`)).rejects.toThrow(
+        /TRUNCATE is not allowed/,
+      );
+    },
+  );
 
   test.each(["seller", "category"])("%s sends complete old rows", async (table) => {
     const { pool } = await postgres.migratedDatabase();

@@ -134,16 +134,20 @@ test("publishes one message for each affected product", async () => {
   await routed();
 });
 
-test("expands a seller or category change over several pages", async () => {
+test("expands a small change itself and hands a large one to the fan-out worker", async () => {
   const txId = await currentXid(pool);
-  startRouter({ pageSize: 2 });
-  await send({ table: "seller", op: "u", before: seller, after: { ...seller, name: "Eve" }, txId });
-  await expectDirty(["1", "2", "3", "4", "5"]);
-
-  dirty = [];
+  startRouter({ inlineLimit: 3 });
   const after = { ...category, name: "Lights" };
   await send({ table: "category", op: "u", before: category, after, txId });
   await expectDirty(["2", "4", "5"]);
+
+  dirty = [];
+  const renamed = { ...seller, name: "Eve" };
+  await send({ table: "seller", op: "u", before: seller, after: renamed, txId });
+  await routed();
+  expect(dirty).toEqual([]);
+  const { rows } = await pool.query("SELECT scope, scope_id, cause FROM pipeline.fanout_job");
+  expect(rows).toMatchObject([{ scope: "seller", scope_id: "1", cause: { txId: `${txId}` } }]);
 });
 
 test("publishes nothing for changes that no document shows, but gets past them", async () => {

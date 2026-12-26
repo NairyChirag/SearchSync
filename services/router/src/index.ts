@@ -6,6 +6,7 @@ import {
   ROUTER_GROUP,
   tableNames,
 } from "@searchsync/contracts";
+import { affectedProducts, createFanoutJob } from "@searchsync/fanout";
 import {
   type ConsumerTuning,
   consumeBatches,
@@ -18,7 +19,6 @@ import {
 import { HistoryChangedError, waitUntilVisible } from "@searchsync/versioning";
 import type { Pool } from "pg";
 import { type Change, type ChangeCause, readChange } from "./change.ts";
-import { productsUsing } from "./expand.ts";
 import { type Plan, planBatch } from "./plan.ts";
 
 export interface RouterOptions {
@@ -26,8 +26,8 @@ export interface RouterOptions {
   brokers: string;
   log: Log;
   signal: AbortSignal;
-  /** How many products to read and publish at a time when a seller or category changes. */
-  pageSize?: number;
+  /** A seller or category change that affects more products than this becomes a fan-out job. */
+  inlineLimit?: number;
   /** After this long the wait is logged and starts again. Nothing is published meanwhile. */
   visibilityTimeoutMs?: number;
   tuning?: ConsumerTuning;
@@ -36,7 +36,7 @@ export interface RouterOptions {
 /** Turns row changes into dirty messages until the signal aborts. Rejects if it cannot go on. */
 export async function runRouter(options: RouterOptions): Promise<void> {
   const { pool, brokers, log, signal, tuning } = options;
-  const { pageSize = 1_000, visibilityTimeoutMs = 60_000 } = options;
+  const { inlineLimit = 500, visibilityTimeoutMs = 60_000 } = options;
   const publisher = await createDirtyPublisher(brokers, log);
 
   const route = async (messages: Message[]): Promise<void> => {
@@ -49,7 +49,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     const published = await repeatUntilDone(
       async () => {
         await waitUntilVisible(pool, transactionIds, { timeoutMs: visibilityTimeoutMs, signal });
-        return publishPlan(pool, publisher, plan, pageSize);
+        return publishPlan(pool, publisher, plan, inlineLimit);
       },
       {
         signal,
@@ -97,7 +97,7 @@ async function publishPlan(
   pool: Pool,
   publisher: DirtyPublisher,
   { products, expansions }: Plan,
-  pageSize: number,
+  inlineLimit: number,
 ): Promise<number> {
   const publish = async (messages: DirtyMessage[]): Promise<number> => {
     await publisher.publish(DIRTY_LIVE, messages);
@@ -106,8 +106,13 @@ async function publishPlan(
 
   let published = await publish([...products].map(([id, cause]) => dirty(id, cause)));
   for (const { sharedRow, cause } of expansions) {
-    for await (const page of productsUsing(pool, sharedRow, pageSize)) {
-      const others = page.filter((id) => !products.has(id));
+    const { table: scope, id: scopeId } = sharedRow;
+    const ids = await affectedProducts(pool, scope, scopeId, "0", inlineLimit + 1);
+    if (ids.length > inlineLimit) {
+      // The live lane stays free for small changes (spec 6.5).
+      await createFanoutJob(pool, { scope, scopeId, cause });
+    } else {
+      const others = ids.filter((id) => !products.has(id));
       published += await publish(others.map((id) => dirty(id, cause)));
     }
   }

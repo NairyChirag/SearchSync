@@ -2,6 +2,25 @@
 # Credentials are for local development only, and every port is open to this machine only.
 name: searchsync
 
+x-app: &app
+  build: .
+  image: searchsync-app
+  # Node does not handle signals as process 1.
+  init: true
+  environment: &app-environment
+    DATABASE_URL: postgres://searchsync:searchsync@postgres:5432/searchsync
+    KAFKA_BROKERS: redpanda:9092
+    CONNECT_URL: http://connect:8083
+    OPENSEARCH_URL: http://opensearch:9200
+
+x-service: &service
+  <<: *app
+  depends_on:
+    init: { condition: service_completed_successfully }
+  # The services stop when they cannot go on, so that this starts them again.
+  restart: unless-stopped
+  mem_limit: 256m
+
 services:
   postgres:
     image: postgres:18.7
@@ -49,6 +68,10 @@ services:
       # dev-container mode turns this on. A typo in a topic name must fail instead.
       - --set
       - redpanda.auto_create_topics_enabled=false
+      # dev-container mode acknowledges messages before they are on disk, so a crash loses them.
+      - --unsafe-bypass-fsync=false
+      - --set
+      - redpanda.write_caching_default=false
     mem_limit: 1200m
     ports: ["127.0.0.1:19092:19092"]
     volumes: ["redpanda-data:/var/lib/redpanda/data"]
@@ -120,17 +143,14 @@ services:
   # Runs once and exits: migrations, first data load, then topics, slot and connector.
   # Every step can be repeated, so it also runs, and changes nothing, on later starts.
   init:
-    build: .
+    <<: *app
     depends_on:
       postgres: { condition: service_healthy }
       redpanda: { condition: service_healthy }
       connect: { condition: service_healthy }
       opensearch: { condition: service_healthy }
     environment:
-      DATABASE_URL: postgres://searchsync:searchsync@postgres:5432/searchsync
-      KAFKA_BROKERS: redpanda:9092
-      CONNECT_URL: http://connect:8083
-      OPENSEARCH_URL: http://opensearch:9200
+      <<: *app-environment
       SEED_SCALE: ${SEED_SCALE:-tiny}
     command:
       - sh
@@ -140,16 +160,68 @@ services:
         npm run seed -- --scale="$$SEED_SCALE" --if-empty
         npm run setup:pipeline
 
-  # Makes `up --wait` wait for init and fail if it fails. For a one-shot service itself, --wait
-  # only checks that it has started. Any image already used here will do. Once there are real
-  # services that depend on init the same way, this one can go.
-  ready:
-    image: postgres:18.7
+  router:
+    <<: *service
+    command: node services/router/src/main.ts
+
+  fanout:
+    <<: *service
+    command: node services/fanout/src/main.ts
+
+  indexer:
+    <<: *service
+    command: node services/indexer/src/main.ts
+
+  reconciler:
+    <<: *service
+    command: node services/reconciler/src/main.ts
+
+  # Runs once and exits: builds the first index and points the alias at it.
+  first-load:
+    <<: *app
     depends_on:
       init: { condition: service_completed_successfully }
-    command: sleep infinity
-    init: true
-    mem_limit: 16m
+      indexer: { condition: service_started }
+    command: node services/reindexer/src/cli.ts first-load
+
+  write-api:
+    <<: *service
+    environment:
+      <<: *app-environment
+      HOST: 0.0.0.0
+    ports: ["127.0.0.1:13001:13001"]
+    command: node services/write-api/src/main.ts
+    healthcheck: &api-health
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:13001/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # Waits for the first load, so `up --wait` ends only when search works, and fails if it cannot.
+  search-api:
+    <<: *service
+    depends_on:
+      first-load: { condition: service_completed_successfully }
+    environment:
+      <<: *app-environment
+      HOST: 0.0.0.0
+    ports: ["127.0.0.1:13002:13002"]
+    command: node services/search-api/src/main.ts
+    healthcheck:
+      <<: *api-health
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:13002/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
 
 volumes:
   postgres-data:

@@ -33,6 +33,7 @@ beforeAll(async () => {
   ]);
   await migrate(postgres.getConnectionUri());
   pool = createPool(postgres.getConnectionUri());
+  await pool.query("DROP FUNCTION refuse_truncate() CASCADE");
   client = createSearchClient(`http://${opensearch.getHost()}:${opensearch.getMappedPort(9200)}`);
 });
 

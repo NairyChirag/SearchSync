@@ -28,6 +28,21 @@ export function topicDifferences(expected: TopicSpec, actual: ActualTopic): stri
   return differences;
 }
 
+/** The names of the topics that do not exist. */
+export async function missingTopics(
+  brokers: string,
+  specs: readonly TopicSpec[],
+): Promise<string[]> {
+  const admin = createKafka(brokers).admin();
+  await admin.connect();
+  try {
+    const names = new Set(await admin.listTopics());
+    return specs.map(({ name }) => name).filter((name) => !names.has(name));
+  } finally {
+    await admin.disconnect();
+  }
+}
+
 /**
  * Creates the missing topics and returns their names. An existing topic that does not match is an
  * error, never changed here: more partitions would move keys to other partitions, and shorter

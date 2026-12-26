@@ -3,6 +3,7 @@
 !package.json
 !package-lock.json
 !packages
+!services
 !tools
 !db
 **/node_modules

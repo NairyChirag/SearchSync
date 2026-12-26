@@ -1,5 +1,6 @@
 import { REPLICATION_SLOT } from "@searchsync/contracts";
 import { Client } from "pg";
+import { waitFor } from "./wait.ts";
 
 const PLUGIN = "pgoutput";
 
@@ -41,8 +42,7 @@ export function decideSlotAction(
 const changesLost = (what: string): Error =>
   new Error(
     `Replication slot ${REPLICATION_SLOT} ${what}, so changes were lost and the search index ` +
-      "can be out of date. Not starting the connector: recreate the slot and run a full reindex " +
-      "(spec 6.7).",
+      "can be out of date. Not starting the connector: run `npm run recover`, then a full reindex.",
   );
 
 /**
@@ -92,6 +92,94 @@ export async function ensureSlot(databaseUrl: string): Promise<SlotAction> {
       );
     }
     return action;
+  } finally {
+    await client.end();
+  }
+}
+
+export interface Position {
+  /** What Connect has stored, if anything. */
+  stored: bigint | undefined;
+  slotCreated: bigint;
+  current: bigint;
+  /** The connector has had a position before. */
+  delivering: boolean;
+}
+
+/** What is wrong with the stored position, if anything. Each case would skip changes silently. */
+export function findPositionProblem(
+  { stored, slotCreated, current, delivering }: Position,
+  action: SlotAction,
+): string | undefined {
+  if (stored === undefined) {
+    return delivering ? "Kafka Connect lost its position in the WAL" : undefined;
+  }
+  if (stored > current) return "Kafka Connect is ahead of Postgres, which was replaced or restored";
+  if (action === "create" || stored < slotCreated) {
+    return "Kafka Connect has a position from before the slot was created";
+  }
+  return undefined;
+}
+
+export async function checkPosition(
+  databaseUrl: string,
+  storedLsn: string | undefined,
+  action: SlotAction,
+): Promise<void> {
+  const [row] = await query<{ created: string; current: string; delivering: boolean }>(
+    databaseUrl,
+    `SELECT (created_lsn - '0/0')::text AS created,
+            (pg_current_wal_lsn() - '0/0')::text AS current,
+            delivering_since IS NOT NULL AS delivering
+     FROM pipeline.replication_slot WHERE slot_name = $1`,
+  );
+  if (!row) throw new Error(`Replication slot ${REPLICATION_SLOT} is not recorded`);
+  const problem = findPositionProblem(
+    {
+      stored: storedLsn === undefined ? undefined : BigInt(storedLsn),
+      slotCreated: BigInt(row.created),
+      current: BigInt(row.current),
+      delivering: row.delivering,
+    },
+    action,
+  );
+  if (problem) {
+    throw new Error(
+      `${problem}, so changes were lost. Run \`npm run recover\`, then a full reindex.`,
+    );
+  }
+}
+
+export const markDelivering = (databaseUrl: string): Promise<unknown> =>
+  query(
+    databaseUrl,
+    `UPDATE pipeline.replication_slot SET delivering_since = now()
+     WHERE slot_name = $1 AND delivering_since IS NULL`,
+  );
+
+export const isSlotRecorded = async (databaseUrl: string): Promise<boolean> =>
+  (await query(databaseUrl, "SELECT 1 FROM pipeline.replication_slot WHERE slot_name = $1"))
+    .length > 0;
+
+/** Removes the slot, if it is still there, and our record of it. */
+export async function forgetSlot(databaseUrl: string): Promise<void> {
+  // The connector's connection can take a moment to let go of the slot.
+  await waitFor(`Replication slot ${REPLICATION_SLOT} to be free`, () =>
+    query(
+      databaseUrl,
+      "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1",
+    ),
+  );
+  await query(databaseUrl, "DELETE FROM pipeline.replication_slot WHERE slot_name = $1");
+}
+
+/** Runs one statement about our slot on its own connection. */
+async function query<Row extends object>(databaseUrl: string, sql: string): Promise<Row[]> {
+  const client = new Client({ connectionString: databaseUrl, statement_timeout: 60_000 });
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    return (await client.query<Row & Record<string, unknown>>(sql, [REPLICATION_SLOT])).rows;
   } finally {
     await client.end();
   }

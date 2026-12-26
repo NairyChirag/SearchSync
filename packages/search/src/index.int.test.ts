@@ -184,6 +184,15 @@ describe("pointAliasAt", () => {
     expect(await searchIds()).toEqual(["3"]);
   });
 
+  test("takes the alias away from a closed index too", async () => {
+    const [first, second] = [await newIndex(), await newIndex()];
+    await pointAliasAt(client, first);
+    await client.indices.close({ index: first });
+    await pointAliasAt(client, second);
+    const { body } = await client.indices.getAlias({ name: SEARCH_ALIAS, expand_wildcards: "all" });
+    expect(Object.keys(body)).toEqual([second]);
+  });
+
   test("makes OpenSearch itself refuse writes through the alias", async () => {
     await pointAliasAt(client, await newIndex());
     await expect(client.index({ index: SEARCH_ALIAS, id: "1", body: live("1") })).rejects.toThrow(
