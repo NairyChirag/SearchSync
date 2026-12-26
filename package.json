@@ -1,0 +1,36 @@
+{
+  "name": "searchsync",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/*",
+    "tools/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "db:migrate": "node packages/db/src/cli.ts",
+    "seed": "node tools/generator/src/cli.ts",
+    "setup:pipeline": "node tools/setup/src/cli.ts",
+    "smoke": "node tools/setup/src/smoke.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "@testcontainers/postgresql": "12.2.4",
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
+    "fast-check": "5.0.1",
+    "testcontainers": "12.2.4",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  },
+  "allowScripts": {
+    "@confluentinc/kafka-javascript@1.11.1": true
+  }
+}

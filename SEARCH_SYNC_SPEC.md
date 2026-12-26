@@ -17,7 +17,7 @@ We are building a pipeline that handles all of these, plus a fault lab that prov
 
 ### Guarantees
 
-1. **Convergence:** once writes stop and every component is healthy, OpenSearch matches Postgres exactly, whatever failed along the way.
+1. **Convergence:** once writes stop and every component is healthy, OpenSearch matches Postgres exactly, whatever failed along the way. Parked documents (6.6) are the one exception: they are counted, alerted on and listed.
 2. **No going backwards:** a stale write never replaces a newer one, and a deleted record never comes back.
 3. **Zero-downtime reindex:** search keeps serving fresh results during a mapping change, and it can be rolled back.
 4. **Visible drift:** differences are found, counted and repaired automatically.
@@ -57,14 +57,14 @@ For each milestone, after the go-ahead:
 6. **Review with a fresh subagent** that did not write the code. It checks the result against this spec and tries to break the guarantees in section 1. Fix what it finds before finishing.
 7. **Report** what was built, test results, open risks and decisions for the owner, then stop.
 
-| Role | Owns |
-| --- | --- |
-| Orchestrator | Contracts, plan, merges, docs, final verification |
-| Pipeline agent | `router`, `fanout`, `indexer` |
-| Data agent | `write-api`, data generator, `reindexer`, `reconciler` |
-| Platform agent | Docker Compose, CI, metrics, dashboards, `search-api` |
-| Test agent | Fault lab, property tests, comparison tool |
-| Reviewer | Read-only: correctness and spec compliance |
+| Role           | Owns                                                   |
+| -------------- | ------------------------------------------------------ |
+| Orchestrator   | Contracts, plan, merges, docs, final verification      |
+| Pipeline agent | `router`, `fanout`, `indexer`                          |
+| Data agent     | `write-api`, data generator, `reindexer`, `reconciler` |
+| Platform agent | Docker Compose, CI, metrics, dashboards, `search-api`  |
+| Test agent     | Fault lab, property tests, comparison tool             |
+| Reviewer       | Read-only: correctness and spec compliance             |
 
 Do not split up the versioning and tombstone logic (6.3 and 6.4). One agent writes it in a single shared module, the test agent writes its tests separately from the spec, and every service uses that module.
 
@@ -72,18 +72,19 @@ Skip subagents for small tasks, where briefing one costs more than doing the wor
 
 ## 3. Tech
 
-| Area | Choice |
-| --- | --- |
-| Language | TypeScript (strict), Node.js LTS |
-| Source of truth | PostgreSQL with logical replication |
-| Change capture | Debezium on Kafka Connect |
-| Log | Redpanda locally (Kafka API) |
-| Search | OpenSearch: 1 node for development, 3 for failure tests |
-| Clients | `pg`, `@confluentinc/kafka-javascript`, `@opensearch-project/opensearch` |
-| Tests | Vitest, Testcontainers, fast-check |
-| Faults and load | Toxiproxy, k6 |
-| Observability | Prometheus, Grafana, OpenTelemetry traces |
-| Local setup | Docker Compose, one command to start |
+| Area            | Choice                                                                                                              |
+| --------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Language        | TypeScript (strict), Node.js LTS                                                                                    |
+| Source of truth | PostgreSQL with logical replication                                                                                 |
+| Change capture  | Debezium on Kafka Connect                                                                                           |
+| Log             | Redpanda locally (Kafka API)                                                                                        |
+| Search          | OpenSearch: 1 node for development. For failure tests, 2 data nodes plus a small manager-eligible node without data |
+| Clients         | `pg`, `@confluentinc/kafka-javascript`, `@opensearch-project/opensearch`                                            |
+| Libraries       | zod (message checks), Fastify (HTTP), prom-client (metrics), Biome (lint and format)                                |
+| Tests           | Vitest, Testcontainers, fast-check                                                                                  |
+| Faults and load | Toxiproxy, k6                                                                                                       |
+| Observability   | Prometheus, Grafana, OpenTelemetry traces                                                                           |
+| Local setup     | Docker Compose, one command to start                                                                                |
 
 Run on Linux or WSL2, with the repo inside the Linux filesystem.
 
@@ -96,7 +97,9 @@ An invented marketplace, chosen because one search document is built from severa
 - `product(id, seller_id, title, description, price_minor, status)`
 - `product_category(product_id, category_id)`
 
-One OpenSearch document per product includes its seller's name and rating and its category names. So a seller or category change can affect many documents.
+One OpenSearch document per product includes its seller's name and rating and its category names. So a seller or category change can affect many documents. Only a product's direct categories count, not their parents.
+
+A seller or category that still has products cannot be deleted. Otherwise one delete would become up to 200,000 link-row deletes in the live lane.
 
 Every table has a `row_version bigint`, set by a `BEFORE INSERT OR UPDATE` trigger from a shared sequence.
 
@@ -129,15 +132,15 @@ Every table has a `row_version bigint`, set by a `BEFORE INSERT OR UPDATE` trigg
 
 ### Services
 
-| Service | Job |
-| --- | --- |
-| `write-api` | Create, update and delete domain rows. Knows nothing about search |
-| `router` | Turns row changes into "this product is dirty" messages |
-| `fanout` | Expands one large change into many dirty messages, with checkpoints |
-| `indexer` | Re-reads dirty products from Postgres and writes them to OpenSearch |
-| `reindexer` | Runs backfills and switches indexes |
-| `reconciler` | Finds and repairs drift |
-| `search-api` | Search with filters and facets, through an alias |
+| Service      | Job                                                                 |
+| ------------ | ------------------------------------------------------------------- |
+| `write-api`  | Create, update and delete domain rows. Knows nothing about search   |
+| `router`     | Turns row changes into "this product is dirty" messages             |
+| `fanout`     | Expands one large change into many dirty messages, with checkpoints |
+| `indexer`    | Re-reads dirty products from Postgres and writes them to OpenSearch |
+| `reindexer`  | Runs backfills and switches indexes                                 |
+| `reconciler` | Finds and repairs drift                                             |
+| `search-api` | Search with filters and facets, through an alias                    |
 
 ## 6. Key design decisions
 
@@ -156,23 +159,37 @@ A dirty message carries the product ID, plus the table, key and `row_version` th
 
 ### 6.3 Take the version before reading
 
-Two workers can still read at different times and write in the wrong order. For each batch, in this exact order:
+Two workers can read at different times and write in the wrong order. Two rules together prevent a lost update.
 
-1. Take a version: `SELECT nextval('doc_version_seq')`
+**Rule 1: the router publishes a dirty message only once the change is visible.** Postgres can stream a commit to Debezium shortly before other sessions can see it (PostgreSQL bug #19733). So before the router publishes, creates a fan-out job or counts affected products, it waits until every transaction in its batch has finished:
+
+- Poll `pg_xact_status(xid)`, each poll in its own `READ COMMITTED` statement on the primary. Wait while it says `in progress`. `committed`, or null for a very old transaction, means go on. `aborted` or an error means the history changed (a restore or failover): stop and alert.
+- Debezium reports 32-bit transaction IDs. Widen one with the **signed** 32-bit distance from the current snapshot's xmax. Simply comparing it with xmax can choose the wrong epoch and wrongly report "visible".
+- Check every transaction, not only the latest. Transactions can become visible in a different order from their commits.
+- Commit the CDC offsets only after the dirty messages are acknowledged.
+
+So a dirty message always refers to a change that every later read will see.
+
+**Rule 2: the indexer takes the version first.** For each batch, in this exact order:
+
+1. Take a version: `SELECT nextval('doc_version_seq')`, committed on its own
 2. **Then** read the products, in a separate statement so it gets a newer snapshot
 3. Write to OpenSearch with that number, using `version_type: external`
 
-OpenSearch rejects a write whose version is not higher than the stored one. A write with a higher version took its number later, so it also read later than the last change's own re-read, and must include that change. Taking the version *after* reading breaks this. Write a test that proves the wrong order loses updates.
+OpenSearch rejects a write whose version is not higher than the stored one. The last change's own re-read takes its version after that change is visible. Any write with a higher version took its number later still, so it also read later and must include the change.
+
+Breaking either rule loses updates. Write tests that prove it for both.
 
 - Read from the primary, never a lagging replica.
-- Use one SQL statement or a `REPEATABLE READ` transaction to build a document, so its parts agree.
-- A change can reach the indexer slightly before it is visible to other queries. If the row that caused the message has a lower `row_version` than the message says, or is missing after an insert or update, wait and re-read. After a few tries continue, since the row may have been deleted since.
+- Use one SQL statement to build a document, so its parts agree. If a `REPEATABLE READ` transaction is ever needed, take the version **outside** it: its snapshot is fixed when its first statement starts.
+- The sequence keeps `CACHE 1`. Per-session caching would hand out low numbers late.
+- If stored versions are ever above the sequence (a Postgres restore, or a crash in a very small window), writes get 409s that look like success. Check for this at startup and in the reconciler, and move the sequence forward.
 
 ### 6.4 Deletes are tombstones first
 
 OpenSearch forgets a deleted document's version after a short time (`index.gc_deletes`, 60 seconds by default). A late write after that would bring the product back.
 
-So a delete writes `{ "deleted": true }` with a version. The search alias filters these out, and a cleanup job removes them after 7 days.
+So a delete writes `{ "deleted": true }` with a version. The search alias filters these out, and a cleanup job removes them after 7 days. The cleanup deletes only if the document is unchanged since it was read (`if_seq_no` and `if_primary_term`), so it cannot remove a product that was just recreated.
 
 ### 6.5 Big changes use a separate lane
 
@@ -182,22 +199,25 @@ If a change affects more than 500 products, the router creates a fan-out job ins
 
 A bulk request can return 200 while individual items failed.
 
-| Item result | Action |
-| --- | --- |
-| Success | Done |
-| 409 version conflict | Done: something newer is already there |
-| 429 rejected | Retry with backoff and jitter, and reduce concurrency |
-| 400 mapping or parse error | Park it in Postgres with the error, then continue |
-| 5xx or timeout | Retry |
-| Cluster unreachable | Pause consuming. **Never park documents because of an outage** |
+| Item result                | Action                                                                                                              |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Success                    | Done                                                                                                                |
+| 409 version conflict       | Done: something newer is already there                                                                              |
+| 429 rejected               | Retry with backoff and jitter, and reduce concurrency                                                               |
+| 400 mapping or parse error | Park it in Postgres with the error, then continue                                                                   |
+| 5xx or timeout             | Retry                                                                                                               |
+| Cluster unreachable        | Pause consuming. **Never park documents because of an outage**                                                      |
+| Index not found            | Stop and alert. Automatic index creation is turned off, so a write can never create an index with a guessed mapping |
 
 - Commit Kafka offsets only when every item in the batch is done or parked.
 - Concurrency rises slowly while healthy and halves on 429s.
-- Parked documents are visible, alerted on and can be retried with one command.
+- Parked documents are visible, alerted on and can be retried with one command. A later successful write for the same product clears its entry.
 
 ### 6.7 Protect Postgres from the pipeline
 
 A replication slot keeps WAL until Debezium reads it. If Debezium stays down, **the source database can run out of disk**. Set `max_slot_wal_keep_size`, alert on slot lag, and document the recovery: if the slot is lost, recreate it and run a full reindex.
+
+Our setup creates the slot and records that it did. With no stored offset, Debezium silently creates a missing slot, which would hide a gap. So setup refuses to start the connector if a recorded slot is missing.
 
 ### 6.8 Reindex without downtime
 
@@ -227,21 +247,23 @@ Each index version (`products_v1`, `products_v2`) has **its own consumer group**
 
 Each scenario is an automated test: load a dataset, run traffic, inject the fault, heal it, wait, then compare **every** document with Postgres.
 
-| # | Fault | Expected |
-| --- | --- | --- |
-| 1 | Indexer killed mid-batch | Work repeats harmlessly |
-| 2 | Indexer frozen for 2 minutes, then resumed | Its stale writes are rejected |
-| 3 | OpenSearch down for 10 minutes | Consumption pauses, nothing is parked, lag drains after |
-| 4 | OpenSearch slow and returning 429s | Concurrency drops, no retry storm, live lane still moves |
-| 5 | One OpenSearch node lost out of 3 | Search and indexing continue |
-| 6 | Debezium down for 10 minutes | Slot lag alert fires, then full catch-up |
-| 7 | Replication slot invalidated | Runbook restores convergence through a reindex |
-| 8 | Messages duplicated and shuffled | Same final result |
-| 9 | Category with 200,000 products renamed under load | Live freshness stays within target |
-| 10 | Document that breaks the mapping | Parked, others unaffected |
-| 11 | Delete, then a very late old write | Product stays deleted |
-| 12 | Reindex during heavy writes, with a crash in the middle | Resumes, switches, no lost update |
-| 13 | Documents altered or removed directly in OpenSearch | Reconciler finds and repairs all of them |
+Durations are configurable. CI uses short ones so it stays usable; published results always use the full durations below.
+
+| #   | Fault                                                   | Expected                                                 |
+| --- | ------------------------------------------------------- | -------------------------------------------------------- |
+| 1   | Indexer killed mid-batch                                | Work repeats harmlessly                                  |
+| 2   | Indexer frozen for 2 minutes, then resumed              | Its stale writes are rejected                            |
+| 3   | OpenSearch down for 10 minutes                          | Consumption pauses, nothing is parked, lag drains after  |
+| 4   | OpenSearch slow and returning 429s                      | Concurrency drops, no retry storm, live lane still moves |
+| 5   | One OpenSearch node lost out of 3                       | Search and indexing continue                             |
+| 6   | Debezium down for 10 minutes                            | Slot lag alert fires, then full catch-up                 |
+| 7   | Replication slot invalidated                            | Runbook restores convergence through a reindex           |
+| 8   | Messages duplicated and shuffled                        | Same final result                                        |
+| 9   | Category with 200,000 products renamed under load       | Live freshness stays within target                       |
+| 10  | Document that breaks the mapping                        | Parked, others unaffected                                |
+| 11  | Delete, then a very late old write                      | Product stays deleted                                    |
+| 12  | Reindex during heavy writes, with a crash in the middle | Resumes, switches, no lost update                        |
+| 13  | Documents altered or removed directly in OpenSearch     | Reconciler finds and repairs all of them                 |
 
 ## 8. Observability
 
@@ -258,36 +280,44 @@ One Grafana dashboard answers: is search fresh, and if not, which stage is behin
 ## 9. Milestones
 
 ### M0: Skeleton
+
 - [ ] Docker Compose stack, migrations, data generator, CI
 - [ ] `docs/DESIGN.md` with capacity estimates: event rate, document size, topic size, backfill time
 
 ### M1: Happy path
+
 - [ ] A row change becomes searchable through Debezium, router and indexer
+- [ ] The shared versioning and tombstone module (6.3 and 6.4), because the backfill runs beside live writes
 - [ ] Backfill of the full dataset
 - [ ] A comparison tool that checks every document against Postgres
 
 ### M2: Correctness
-- [ ] Versioned writes, tombstones, bulk error handling, parking
+
+- [ ] Bulk error handling, parking, tombstone cleanup, and tests that break each rule in 6.3
 - [ ] Property test: random writes with random duplication, reordering and crashes always converge
 - [ ] Faults 1, 2, 3, 8, 10, 11 pass
 - **Complete and demoable. Tag `v0.1`.**
 
 ### M3: Load
+
 - [ ] Two lanes, fan-out jobs, adaptive concurrency
 - [ ] Dashboard, alerts, canary
 - [ ] Faults 4, 5, 6, 9 pass
 
 ### M4: Reindex and reconciliation
+
 - [ ] Full reindex under load with rollback
 - [ ] Reconciler
 - [ ] Faults 7, 12, 13 pass
 
 ### M5: Case study and polish
+
 - [ ] Case study (section 11)
 - [ ] README, benchmarks, recorded demo of a reindex under load while OpenSearch loses a node
 - [ ] Tag `v1.0`
 
 ### Stretch, only after v1.0
+
 Read-your-own-writes tokens, blue-green clusters, cheaper reconciliation with range checksums, a transactional outbox version for comparison.
 
 ## 10. Benchmarks
@@ -296,18 +326,18 @@ Record hardware, versions, dataset, commit hash and exact command. Report p50, p
 
 **Starting targets.** These are guesses; replace them with measurements.
 
-| Measure | Target |
-| --- | --- |
-| Freshness p95 at 500 row changes/s | under 3 s |
+| Measure                                                          | Target    |
+| ---------------------------------------------------------------- | --------- |
+| Freshness p95 at 500 row changes/s                               | under 3 s |
 | Freshness p95 of the live lane during a 200,000-document fan-out | under 5 s |
-| Failed searches during a reindex and switch | 0 |
-| Differences after any fault scenario | 0 |
+| Failed searches during a reindex and switch                      | 0         |
+| Differences after any fault scenario                             | 0         |
 
 Also report the extra read load on Postgres, the backfill rate, and the first bottleneck found with how it was fixed.
 
 ## 11. Case study: a real class of incident
 
-Recreate the *type* of OpenSearch problem the owner has fixed in production, in this project's invented domain. **The owner fills this in** before M5:
+Recreate the _type_ of OpenSearch problem the owner has fixed in production, in this project's invented domain. **The owner fills this in** before M5:
 
 - Symptom:
 - How it was noticed:
@@ -325,6 +355,7 @@ Then add a switch that turns the fix off, a load test that reproduces the failur
 - [ ] The owner can explain without notes: why dual writes fail, why the version is taken before the read, why deletes need tombstones, how a reindex misses nothing, and why an outage must not fill the parked list
 
 ### Resume bullets to earn
+
 Fill in X and Y from real measurements only.
 
 - Designed a Postgres-to-OpenSearch sync pipeline (Debezium, Kafka) keeping X million documents fresh within Y s at p95, with no divergence across 13 injected failure scenarios.
@@ -336,7 +367,7 @@ Fill in X and Y from real measurements only.
 - Debezium PostgreSQL connector documentation
 - OpenSearch documentation on the bulk API, external versioning and aliases
 - PostgreSQL documentation on logical replication slots
-- *Designing Data-Intensive Applications*, chapters on derived data and stream processing
+- _Designing Data-Intensive Applications_, chapters on derived data and stream processing
 
 ## 14. First prompt for Claude Code
 
