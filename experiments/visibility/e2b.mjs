@@ -1,0 +1,18 @@
+import pg from 'pg'; const cfg={host:'127.0.0.1',user:'postgres',database:'postgres'};
+const mk=async()=>{const c=new pg.Client(cfg);await c.connect();return c}; const a=await mk(),b=await mk();
+const q=async(c,s,v)=>Object.values((await c.query(s,v)).rows[0]??{})[0];
+const vis=x=>q(b,'select pg_visible_in_snapshot($1::text::xid8,pg_current_snapshot())',[x]);
+await a.query('create table if not exists x(i int)');
+const old=await q(a,'select pg_current_xact_id()::text');
+for(let i=0;i<50;i++) await a.query('insert into x values(1)');
+console.log('old committed xid',old,'snapshot',await q(b,'select pg_current_snapshot()::text'),'->',await vis(old));
+console.log('xid 3 (ancient) ->',await vis('3'));
+await a.query('begin'); const ab=await q(a,'select pg_current_xact_id()::text');
+console.log('in-progress top xid',ab,'->',await vis(ab));
+await a.query('rollback'); await b.query('insert into x values(2)');
+console.log('ABORTED top xid',ab,'->',await vis(ab),'status',await q(b,'select pg_xact_status($1::text::xid8)',[ab]));
+await a.query('begin'); const top=await q(a,'select pg_current_xact_id()::text');
+await a.query('savepoint s'); await a.query('insert into x values(99)'); const sub=await q(a,'select max(xmin::text::bigint)::text from x where i=99');
+await b.query('insert into x values(3)');
+console.log('open txn top',top,'->',await vis(top),'| its SUBxid',sub,'->',await vis(sub),'(row actually visible:',(await b.query('select 1 from x where i=99')).rowCount>0,') snapshot',await q(b,'select pg_current_snapshot()::text'));
+await a.query('commit'); console.log('after commit top ->',await vis(top)); process.exit(0);

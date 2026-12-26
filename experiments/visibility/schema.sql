@@ -1,0 +1,8 @@
+DROP TABLE IF EXISTS t; DROP TABLE IF EXISTS d; DROP SEQUENCE IF EXISTS dseq;
+CREATE TABLE t(id int primary key, v bigint not null) WITH (fillfactor=50);
+INSERT INTO t SELECT g,0 FROM generate_series(1,2000) g;
+CREATE TABLE d(id int primary key, x int);
+INSERT INTO d SELECT g,0 FROM generate_series(1,1500000) g;
+CREATE SEQUENCE dseq CACHE 1;
+DROP PUBLICATION IF EXISTS p; CREATE PUBLICATION p FOR TABLE t,d;
+VACUUM ANALYZE t; VACUUM ANALYZE d;
