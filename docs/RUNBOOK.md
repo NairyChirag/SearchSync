@@ -47,6 +47,8 @@ would quietly create a new slot and skip everything in between.
 Look at the **task**, not only the connector: a failed task leaves the connector `RUNNING`.
 
 - Kafka Connect does not answer: `docker compose up -d connect`.
+- Setup says that Connect is stuck: `docker compose restart connect`, then setup again. After the
+  broker was killed, Connect can stop reading its own settings while it still streams changes.
 - The task failed: read its trace, fix the cause, then run `npm run setup:pipeline`. That restarts
   the task, and reports it if the slot was lost.
 

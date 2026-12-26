@@ -220,7 +220,7 @@ export class Lab {
     try {
       await this.#compareAll(expectedParked);
     } finally {
-      await this.compose("start", "monitor");
+      await this.compose("up", "-d", "--no-deps", "monitor");
     }
   }
 

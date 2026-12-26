@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   CDC_PREFIX,
   CONNECTOR_NAME,
@@ -7,7 +8,7 @@ import {
   type TableName,
   tableNames,
 } from "@searchsync/contracts";
-import { waitFor } from "./wait.ts";
+import { reason, waitFor } from "./wait.ts";
 
 const keyColumns: Record<TableName, string> = {
   seller: "id",
@@ -102,11 +103,25 @@ const SETTLED_POLLS = 4;
 /** Creates or updates the connector, and waits until its task runs and has stored an offset. */
 export async function registerConnector(connectUrl: string): Promise<void> {
   const path = `/connectors/${CONNECTOR_NAME}`;
-  await request(connectUrl, "PUT", `${path}/config`, connectorConfig);
+  const exists = await connectorExists(connectUrl);
+  const { name: _, ...current } = exists
+    ? ((await request(connectUrl, "GET", `${path}/config`)) as Record<string, string>)
+    : {};
+  const before = exists
+    ? ((await request(connectUrl, "GET", `${path}/status`)) as ConnectorStatus)
+    : undefined;
+  // Only what is needed: a worker can keep streaming and yet be unable to save a change.
+  if (!isDeepStrictEqual(current, connectorConfig)) {
+    await request(connectUrl, "PUT", `${path}/config`, connectorConfig);
+  }
   // Recovery stops the connector, and a new config does not start it again.
-  await request(connectUrl, "PUT", `${path}/resume`);
+  if (before?.connector.state === "STOPPED" || before?.connector.state === "PAUSED") {
+    await request(connectUrl, "PUT", `${path}/resume`);
+  }
   // An unchanged config does not restart a task that failed earlier. This does, and only that.
-  await request(connectUrl, "POST", `${path}/restart?includeTasks=true&onlyFailed=true`);
+  if (before && findFailure(before)) {
+    await request(connectUrl, "POST", `${path}/restart?includeTasks=true&onlyFailed=true`);
+  }
 
   let previous = "";
   let repeats = 0;
@@ -160,21 +175,32 @@ export async function forgetPosition(connectUrl: string): Promise<void> {
   await request(connectUrl, "DELETE", `${path}/offsets`);
 }
 
+/** Every request here can safely be repeated. */
 async function request(
   connectUrl: string,
   method: string,
   path: string,
   body?: unknown,
 ): Promise<unknown> {
-  const deadline = Date.now() + 60_000;
+  const deadline = Date.now() + 120_000;
   for (;;) {
-    const response = await fetch(new URL(path, connectUrl), {
-      method,
-      headers: { "content-type": "application/json" },
-      body: body === undefined ? null : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
-    });
-    const text = await response.text();
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(new URL(path, connectUrl), {
+        method,
+        headers: { "content-type": "application/json" },
+        body: body === undefined ? null : JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      });
+      text = await response.text();
+    } catch (error) {
+      // Connect can stall for a while after Kafka was away.
+      const timedOut = error instanceof Error && error.name === "TimeoutError";
+      if (timedOut && Date.now() < deadline) continue;
+      const hint = timedOut ? ". Kafka Connect is stuck, restart it (docs/RUNBOOK.md)" : "";
+      throw new Error(`${method} ${path} failed: ${reason(error)}${hint}`, { cause: error });
+    }
     if (response.ok) return text === "" ? undefined : JSON.parse(text);
     // Connect answers 409 while it rebalances, as it does just after a start or a new connector.
     if (response.status !== 409 || Date.now() > deadline) {

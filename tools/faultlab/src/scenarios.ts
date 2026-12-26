@@ -226,27 +226,37 @@ export const scenarios: Scenario[] = [
     // Repeats the rename for this long. One rename of 200,000 products already takes a while.
     seconds: { quick: 20, full: 120 },
     async run(lab, seconds) {
-      const probes: number[] = [];
-      const running: Promise<unknown>[] = [];
-      await lab.withTraffic(RATE, async () => {
+      const probes: Promise<number>[] = [];
+      let renaming = true;
+      const probe = async () => {
+        while (renaming) {
+          probes.push(lab.timeToSearch());
+          await sleep(200);
+        }
+      };
+      const rename = async () => {
         for (const end = Date.now() + seconds * 1000; Date.now() < end; ) {
           const jobs = await lab.count("pipeline.fanout_job");
           await renameLargestCategory(lab);
           while ((await lab.count("pipeline.fanout_job")) === jobs) await sleep(50);
-          const busy = async () =>
+          const index = indexerGroup(await lab.liveIndex());
+          while (
             (await lab.count("pipeline.fanout_job WHERE finished_at IS NULL")) > 0 ||
-            (await lab.lag(indexerGroup(await lab.liveIndex()), [DIRTY_BULK])) > 0;
-          while (await busy()) {
-            // At the same time, because one takes about as long as a small fan-out.
-            running.push(lab.timeToSearch().then((ms) => probes.push(ms)));
-            await sleep(200);
+            (await lab.lag(index, [DIRTY_BULK])) > 0
+          ) {
+            await sleep(50);
           }
         }
-        await Promise.all(running);
+        renaming = false;
+      };
+      let times: number[] = [];
+      await lab.withTraffic(RATE, async () => {
+        await Promise.all([rename(), probe()]);
+        times = await Promise.all(probes);
       });
-      lab.note(`During the fan-out, live changes were searchable after ${describe(probes)}`);
-      if (probes.length < 20) throw new Error("Too few measurements");
-      if (percentile(probes, 0.95) > 5_000) throw new Error("The target is a p95 below 5 s");
+      lab.note(`During the fan-out, live changes were searchable after ${describe(times)}`);
+      if (times.length < 20) throw new Error("Too few measurements");
+      if (percentile(times, 0.95) > 5_000) throw new Error("The target is a p95 below 5 s");
       await lab.expectConverged();
     },
   },
