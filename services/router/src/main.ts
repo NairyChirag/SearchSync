@@ -18,3 +18,5 @@ try {
 } finally {
   await pool.end();
 }
+// A Kafka client that failed to connect would keep the process alive, and nothing would restart it.
+process.exit();
