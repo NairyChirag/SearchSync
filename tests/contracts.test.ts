@@ -1,4 +1,5 @@
 import {
+  bigintString,
   cdcTopic,
   DIRTY_BULK,
   DIRTY_LIVE,
@@ -202,5 +203,30 @@ describe("topics", () => {
       ...tableNames.map((table) => retentionOf(cdcTopic(table))),
     );
     expect(retentionOf(dirtyTopic)).toBeGreaterThanOrEqual(longestCdcRetention);
+  });
+});
+
+describe("limits found in review", () => {
+  test("accepts the largest Postgres bigint and nothing above it", () => {
+    expect(bigintString.safeParse("9223372036854775807").success).toBe(true);
+    expect(bigintString.safeParse("9223372036854775808").success).toBe(false);
+  });
+
+  test("rejects a document whose category ids and names differ in length", () => {
+    const doc = {
+      product_id: "1",
+      deleted: false,
+      title: "t",
+      description: "d",
+      price_minor: 1,
+      status: "active",
+      seller_id: "1",
+      seller_name: "s",
+      seller_rating: 4.5,
+      category_ids: ["1"],
+      category_names: ["a"],
+    };
+    expect(productDocument.safeParse(doc).success).toBe(true);
+    expect(productDocument.safeParse({ ...doc, category_names: [] }).success).toBe(false);
   });
 });
