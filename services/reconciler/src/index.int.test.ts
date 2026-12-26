@@ -75,6 +75,22 @@ test("does not count a change that is still in flight as drift", async () => {
   expect(published).toEqual([]);
 });
 
+test("does not count a product that keeps changing as drift", async () => {
+  const { reconciler, pool } = await start();
+  await pool.query("UPDATE product SET title = 'First change' WHERE id = 21");
+  const [result] = await reconcile(
+    {
+      ...reconciler,
+      // Changes again after everything so far was delivered, as a busy product does.
+      changesDelivered: async () => {
+        await pool.query("UPDATE product SET title = 'Second change' WHERE id = 21");
+      },
+    },
+    options,
+  );
+  expect(result).toMatchObject({ suspects: 1, drift: 0 });
+});
+
 test("repairs even when stored versions are above the sequence, as after a restore", async () => {
   const { reconciler, pool, differences } = await start();
   await pool.query("SELECT setval('doc_version_seq', 1)");

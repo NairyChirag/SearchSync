@@ -16,7 +16,13 @@ import {
   tableNames,
 } from "@searchsync/contracts";
 import { createPool } from "@searchsync/db";
-import { createDirtyPublisher, createLog, type DirtyPublisher } from "@searchsync/kafka";
+import {
+  createDirtyPublisher,
+  createLagReader,
+  createLog,
+  type DirtyPublisher,
+  type LagReader,
+} from "@searchsync/kafka";
 import { createSearchClient } from "@searchsync/search";
 import type { Pool } from "pg";
 import { Traffic } from "./traffic.ts";
@@ -31,6 +37,7 @@ export class Lab {
   readonly #kafka: KafkaJS.Kafka;
   readonly #admin: KafkaJS.Admin;
   readonly publisher: DirtyPublisher;
+  readonly #lagReader: LagReader;
   readonly #startedAt = Date.now();
 
   private constructor(
@@ -38,12 +45,14 @@ export class Lab {
     publisher: DirtyPublisher,
     kafka: KafkaJS.Kafka,
     admin: KafkaJS.Admin,
+    lagReader: LagReader,
   ) {
     this.pool = createPool(config.DATABASE_URL);
     this.search = createSearchClient(config.OPENSEARCH_URL);
     this.publisher = publisher;
     this.#kafka = kafka;
     this.#admin = admin;
+    this.#lagReader = lagReader;
   }
 
   static async connect(config: Config): Promise<Lab> {
@@ -52,8 +61,10 @@ export class Lab {
     });
     const admin = kafka.admin();
     await admin.connect();
-    const publisher = await createDirtyPublisher(config.KAFKA_BROKERS, createLog("faultlab"));
-    return new Lab(config, publisher, kafka, admin);
+    const log = createLog("faultlab");
+    const publisher = await createDirtyPublisher(config.KAFKA_BROKERS, log);
+    const lagReader = await createLagReader(config.KAFKA_BROKERS, log);
+    return new Lab(config, publisher, kafka, admin, lagReader);
   }
 
   async close(): Promise<void> {
@@ -62,6 +73,7 @@ export class Lab {
       this.search.close(),
       this.publisher.close(),
       this.#admin.disconnect(),
+      this.#lagReader.close(),
     ]);
   }
 
@@ -71,8 +83,14 @@ export class Lab {
   }
 
   async compose(...args: string[]): Promise<string> {
+    return this.composeWith({}, ...args);
+  }
+
+  /** With extra variables for compose.yaml. */
+  async composeWith(variables: Record<string, string>, ...args: string[]): Promise<string> {
     const { stdout } = await run("docker", ["compose", ...args], {
       cwd: repositoryRoot,
+      env: { ...process.env, ...variables },
       maxBuffer: 64 * 1024 * 1024,
     });
     return stdout;
@@ -151,21 +169,62 @@ export class Lab {
   }
 
   async lag(group: string, topics: string[]): Promise<number> {
-    let lag = 0;
-    const committed = await this.#admin.fetchOffsets({ groupId: group, topics });
-    for (const { topic, partitions } of committed) {
-      const ends = await this.#admin.fetchTopicOffsets(topic);
-      for (const { partition, high, low } of ends) {
-        const offset = partitions.find((p) => p.partition === partition)?.offset;
-        const position = offset === undefined || Number(offset) < 0 ? Number(low) : Number(offset);
-        lag += Math.max(0, Number(high) - position);
+    const lags = await this.#lagReader.read(group, topics);
+    return [...lags.values()].reduce((sum, messages) => sum + messages, 0);
+  }
+
+  /** Changes one product and returns how many milliseconds later a search finds the change. */
+  async timeToSearch(timeoutMs = 120_000): Promise<number> {
+    const startedAt = Date.now();
+    const title = `Probe ${startedAt}`;
+    const { rows } = await this.pool.query<{ id: string }>(
+      "UPDATE product SET title = $1 WHERE id = (SELECT id FROM product ORDER BY random() LIMIT 1) RETURNING id",
+      [title],
+    );
+    const id = rows[0]?.id as string;
+    const filter = [{ term: { product_id: id } }];
+    while (Date.now() - startedAt < timeoutMs) {
+      const { body } = await this.search.search({
+        index: SEARCH_ALIAS,
+        body: { size: 1, _source: ["title"], query: { bool: { filter } } },
+      });
+      if ((body.hits.hits[0]?._source as { title?: string } | undefined)?.title === title) {
+        return Date.now() - startedAt;
       }
+      await sleep(50);
     }
-    return lag;
+    throw new Error(`A change was not searchable after ${timeoutMs / 1000} s`);
+  }
+
+  /** Waits until Prometheus fires an alert. */
+  async waitForAlert(name: string, timeoutMs = 120_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const response = await fetch("http://127.0.0.1:19090/api/v1/alerts");
+      const { data } = (await response.json()) as {
+        data: { alerts: { state: string; labels: { alertname: string } }[] };
+      };
+      if (data.alerts.some((a) => a.labels.alertname === name && a.state === "firing")) {
+        this.note(`Alert ${name} fires`);
+        return;
+      }
+      await sleep(1_000);
+    }
+    throw new Error(`Alert ${name} did not fire`);
   }
 
   /** The end of every scenario: nothing may differ, except documents that must be parked. */
   async expectConverged(expectedParked = 0): Promise<void> {
+    // The canary never stops writing, and only a quiet system can be compared exactly.
+    await this.compose("stop", "monitor");
+    try {
+      await this.#compareAll(expectedParked);
+    } finally {
+      await this.compose("start", "monitor");
+    }
+  }
+
+  async #compareAll(expectedParked: number): Promise<void> {
     await this.drain();
     const index = await this.liveIndex();
     const parked = await this.count("pipeline.parked_document WHERE index_name = $1", [index]);

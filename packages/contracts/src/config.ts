@@ -17,6 +17,8 @@ const configSchema = z.object({
   CONNECT_URL: z.url().default("http://127.0.0.1:18083"),
   OPENSEARCH_URL: z.url().default("http://127.0.0.1:19200"),
   WRITE_API_PORT: z.coerce.number().int().default(13001),
+  /** Where a service offers its metrics. Without it, most services offer none. */
+  METRICS_PORT: z.coerce.number().int().optional(),
   SEARCH_API_PORT: z.coerce.number().int().default(13002),
 });
 export type Config = z.infer<typeof configSchema>;

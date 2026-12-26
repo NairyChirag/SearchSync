@@ -7,6 +7,14 @@ import { prepareWrites } from "@searchsync/versioning";
 import type { Pool } from "pg";
 import { type BatchCounts, type BatchDeps, indexProducts } from "./batch.ts";
 import { type Lane, LaneLimiter, type LimiterOptions } from "./lanes.ts";
+import {
+  bulkDocuments,
+  bulkSeconds,
+  concurrencyLimit,
+  countOutcomes,
+  failedTotal,
+  throttledTotal,
+} from "./metrics.ts";
 import { createParkedStore } from "./parked.ts";
 
 export interface IndexerOptions {
@@ -39,24 +47,37 @@ export async function runIndexer(options: IndexerOptions): Promise<void> {
   const limiter = new LaneLimiter(options.concurrency);
   const stop = new AbortController();
   const either = AbortSignal.any([signal, stop.signal]);
-  const deps: BatchDeps = {
+  concurrencyLimit.set({ index }, limiter.limit);
+  const depsFor = (lane: Lane): BatchDeps => ({
     prepareWrites: (productIds) => prepareWrites(pool, productIds),
     bulkWrite: async (writes) => {
-      const outcomes = await bulkWrite(search, index, writes);
+      const labels = { index, lane };
+      bulkDocuments.observe(labels, writes.length);
+      const finished = bulkSeconds.startTimer(labels);
+      const outcomes = await bulkWrite(search, index, writes)
+        .catch((error) => {
+          failedTotal.inc(labels);
+          throw error;
+        })
+        .finally(finished);
+      countOutcomes(labels, outcomes);
       if (outcomes.some((outcome) => outcome.kind === "retry" && outcome.throttled)) {
+        throttledTotal.inc(labels);
         limiter.throttled();
         log("warn", "OpenSearch is overloaded, slowing down", { index, limit: limiter.limit });
       } else limiter.succeeded();
+      concurrencyLimit.set({ index }, limiter.limit);
       return outcomes;
     },
     parked: createParkedStore(pool, index),
     log,
     signal: either,
     maxOutageDelayMs,
-  };
+  });
 
   const runLane = async (lane: Lane): Promise<void> => {
     const { topic, maxMessages } = lanes[lane];
+    const deps = depsFor(lane);
     await consumeBatches(
       {
         brokers,

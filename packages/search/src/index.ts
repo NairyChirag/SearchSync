@@ -5,6 +5,7 @@ import productsV1 from "../../contracts/opensearch/products_v1.json" with { type
 import { classifyItem, isIndexClosed, isIndexMissing, type WriteOutcome } from "./outcome.ts";
 
 export type { WriteOutcome } from "./outcome.ts";
+export { removeOldTombstones } from "./tombstones.ts";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 // How long OpenSearch waits for an unavailable shard. Shorter than the request timeout, so that

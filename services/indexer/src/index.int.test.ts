@@ -349,6 +349,14 @@ test("waits out an OpenSearch outage without parking, then drains", async () => 
   });
   await markDirty(ids);
   await drained();
+  const membership = () =>
+    logs.map(({ message }) => message).filter((message) => message.startsWith("Partitions"));
+  const joined = () =>
+    membership().filter((message) => message === "Partitions assigned").length -
+    membership().filter((message) => message === "Partitions revoked").length;
+  // One consumer for each lane.
+  await vi.waitFor(() => expect(joined()).toBe(2), { timeout: 30_000 });
+  const beforeOutage = membership().length;
 
   await run("docker", ["stop", container.getId()]);
   const stoppedAt = Date.now();
@@ -371,7 +379,6 @@ test("waits out an OpenSearch outage without parking, then drains", async () => 
   expect(await readIndex(ids)).toEqual(await expected(ids));
   expect(await parkedIds()).toEqual([]);
   expect(logs.some(({ message }) => message.includes("unavailable"))).toBe(true);
-  // It never left its consumer group.
-  const rebalances = logs.filter(({ message }) => message.startsWith("Partitions"));
-  expect(rebalances.map(({ message }) => message)).toEqual(["Partitions assigned"]);
+  // Neither lane left the consumer group.
+  expect(membership().slice(beforeOutage)).toEqual([]);
 }, 300_000);

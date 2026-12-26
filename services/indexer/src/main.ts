@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import { loadConfig } from "@searchsync/contracts";
 import { createPool } from "@searchsync/db";
 import { createLog, errorText } from "@searchsync/kafka";
+import { serveMetrics } from "@searchsync/metrics";
 import { createSearchClient } from "@searchsync/search";
 import { runIndexer } from "./index.ts";
 import { readActiveIndexes, superviseIndexes } from "./supervisor.ts";
@@ -13,6 +14,7 @@ const config = loadConfig();
 const log = createLog("indexer");
 const pool = createPool(config.DATABASE_URL);
 const search = createSearchClient(config.OPENSEARCH_URL);
+serveMetrics(config.METRICS_PORT);
 const stop = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stop.abort());
 

@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { DIRTY_BULK, DIRTY_LIVE, dirtyMessage } from "@searchsync/contracts";
+import { DIRTY_BULK, DIRTY_LIVE, dirtyMessage, indexerGroup } from "@searchsync/contracts";
 import { bulkWrite } from "@searchsync/search";
 import { prepareWrites } from "@searchsync/versioning";
 import type { Lab } from "./lab.ts";
@@ -21,6 +21,33 @@ const restartsOf = async (lab: Lab, service: string): Promise<string> =>
 
 const nextIndex = async (lab: Lab): Promise<string> =>
   `products_v${(await lab.count("pipeline.index_build")) + 1}`;
+
+/** With everything below it, and so with the most documents to rewrite. */
+async function renameLargestCategory(lab: Lab): Promise<void> {
+  const { rows } = await lab.pool.query<{ name: string; products: string }>(
+    `WITH RECURSIVE tree AS (
+       SELECT id AS root, id FROM category WHERE parent_id IS NULL
+       UNION ALL
+       SELECT tree.root, c.id FROM category c JOIN tree ON c.parent_id = tree.id
+     ), largest AS (
+       SELECT root, count(DISTINCT product_id) AS products
+       FROM tree JOIN product_category pc ON pc.category_id = tree.id
+       GROUP BY root ORDER BY products DESC LIMIT 1
+     )
+     UPDATE category SET name = 'Renamed ' || extract(epoch FROM clock_timestamp())
+     FROM largest WHERE category.id = largest.root RETURNING name, products`,
+  );
+  lab.note(`Renamed a category with ${rows[0]?.products} products`);
+}
+
+function percentile(values: number[], part: number): number {
+  const sorted = values.toSorted((a, b) => a - b);
+  return sorted[Math.ceil(part * sorted.length) - 1] ?? Number.NaN;
+}
+
+const describe = (ms: number[]): string =>
+  `${percentile(ms, 0.5)} ms (p50), ${percentile(ms, 0.95)} ms (p95), ${Math.max(...ms)} ms ` +
+  `(slowest of ${ms.length})`;
 
 export const scenarios: Scenario[] = [
   {
@@ -86,6 +113,71 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    id: 4,
+    name: "OpenSearch slow and refusing requests",
+    seconds: { quick: 40, full: 300 },
+    async run(lab, seconds) {
+      const chaos = async (behaviour: { delayMs: number; rejectRate: number }) => {
+        const body = JSON.stringify(behaviour);
+        const response = await fetch("http://127.0.0.1:19299/_chaos", { method: "POST", body });
+        return (await response.json()) as {
+          bulkRequests: number;
+          rejected: number;
+          mostAtOnce: number;
+        };
+      };
+      await lab.compose("up", "-d", "--no-deps", "chaos-proxy");
+      try {
+        const proxied = { INDEXER_OPENSEARCH_URL: "http://chaos-proxy:9299" };
+        await lab.composeWith(proxied, "up", "-d", "--no-deps", "indexer");
+        await lab.timeToSearch();
+        const overloaded = { delayMs: 500, rejectRate: 0.7 };
+        await lab.withTraffic(RATE, async () => {
+          await chaos(overloaded);
+          await renameLargestCategory(lab);
+          await sleep(5_000);
+          // Only counts from here, when the indexer has had time to slow down.
+          await chaos(overloaded);
+          const startedAt = Date.now();
+          const probes: number[] = [];
+          while (Date.now() - startedAt < seconds * 1000) probes.push(await lab.timeToSearch());
+          const elapsed = (Date.now() - startedAt) / 1000;
+          const seen = await chaos({ delayMs: 0, rejectRate: 0 });
+          lab.note(
+            `${(seen.bulkRequests / elapsed).toFixed(1)} requests/s, ${seen.rejected} of ` +
+              `${seen.bulkRequests} refused, at most ${seen.mostAtOnce} at once`,
+          );
+          lab.note(`Live changes searchable after ${describe(probes)}`);
+          if (seen.rejected === 0) throw new Error("The fault had no effect");
+          // The limit is 8 when healthy. Each request takes 0.5 s, so 4 at once are 8 per second.
+          if (seen.mostAtOnce > 4) throw new Error("The indexer did not slow down");
+          if (Math.max(...probes) > 60_000) throw new Error("The live lane did not move");
+        });
+      } finally {
+        await lab.compose("up", "-d", "--no-deps", "indexer");
+        await lab.compose("rm", "-sf", "chaos-proxy");
+      }
+      await lab.expectConverged();
+    },
+  },
+  {
+    id: 6,
+    name: "Debezium down",
+    seconds: { quick: 45, full: 600 },
+    async run(lab, seconds) {
+      await lab.withTraffic(RATE, async () => {
+        const startedAt = Date.now();
+        await lab.compose("stop", "connect");
+        await lab.waitForAlert("SlotLag");
+        await sleep(Math.max(0, seconds * 1000 - (Date.now() - startedAt)));
+        await lab.compose("up", "-d", "--no-deps", "--wait", "connect");
+      });
+      const startedAt = Date.now();
+      await lab.expectConverged();
+      lab.note(`Caught up and compared in ${Math.round((Date.now() - startedAt) / 1000)} s`);
+    },
+  },
+  {
     id: 7,
     name: "Replication slot lost",
     seconds: { quick: 5, full: 5 },
@@ -125,6 +217,30 @@ export const scenarios: Scenario[] = [
           await lab.publisher.publish(DIRTY_LIVE, again.slice(i, i + 1_000));
         }
       });
+      await lab.expectConverged();
+    },
+  },
+  {
+    id: 9,
+    name: "Largest category renamed under load",
+    // Repeats the rename for this long. One rename of 200,000 products already takes a while.
+    seconds: { quick: 20, full: 120 },
+    async run(lab, seconds) {
+      const probes: number[] = [];
+      await lab.withTraffic(RATE, async () => {
+        for (const end = Date.now() + seconds * 1000; Date.now() < end; ) {
+          const jobs = await lab.count("pipeline.fanout_job");
+          await renameLargestCategory(lab);
+          while ((await lab.count("pipeline.fanout_job")) === jobs) await sleep(50);
+          const busy = async () =>
+            (await lab.count("pipeline.fanout_job WHERE finished_at IS NULL")) > 0 ||
+            (await lab.lag(indexerGroup(await lab.liveIndex()), [DIRTY_BULK])) > 0;
+          while (await busy()) probes.push(await lab.timeToSearch());
+        }
+      });
+      lab.note(`During the fan-out, live changes were searchable after ${describe(probes)}`);
+      if (probes.length < 5) throw new Error("Too few measurements");
+      if (percentile(probes, 0.95) > 5_000) throw new Error("The target is a p95 below 5 s");
       await lab.expectConverged();
     },
   },
