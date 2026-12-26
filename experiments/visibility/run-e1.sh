@@ -1,6 +1,6 @@
 #!/bin/bash
 # run-e1.sh <label> <secs> <pgbench clients> <extra pgbench args...>
-export MSYS_NO_PATHCONV=1; HERE=$(cd "$(dirname "$0")"; pwd -W)
+export MSYS_NO_PATHCONV=1; HERE=$(cd "$(dirname "$0")"; pwd)
 L=$1; S=$2; C=$3; shift 3
 P="docker exec ssexp-pg psql -qAt -U postgres"
 $P -c "select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name='s1'" >/dev/null
