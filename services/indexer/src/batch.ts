@@ -86,7 +86,6 @@ async function writePending(
       switch (outcome.kind) {
         case "written":
         case "superseded":
-          counts[outcome.kind] += 1;
           finished.push(write);
           break;
         case "rejected":
@@ -101,13 +100,21 @@ async function writePending(
 
     await parked.clear(finished);
     await parked.park(rejected);
+    // Counted only now: if saving failed, these products would be sent and counted again.
+    counts.written += outcomes.filter(({ kind }) => kind === "written").length;
+    counts.superseded += outcomes.filter(({ kind }) => kind === "superseded").length;
     counts.parked += rejected.length;
     for (const { productId } of finished) pending.delete(productId);
     for (const { write } of rejected) pending.delete(write.productId);
 
     if (again.length > 0) {
       const delayMs = retryDelayMs(attempt);
-      log("warn", "Retrying some products", { count: again.length, delayMs, reason: retryReason });
+      log("warn", "Retrying some products", {
+        attempt: attempt + 1,
+        products: again.length,
+        delayMs,
+        reason: retryReason,
+      });
       counts.retried += again.length;
       await sleep(delayMs, undefined, { signal });
     }

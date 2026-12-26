@@ -1,11 +1,13 @@
 import { parseArgs } from "node:util";
-import { FIRST_INDEX, loadConfig } from "@searchsync/contracts";
+import { loadConfig } from "@searchsync/contracts";
 import { createPool } from "@searchsync/db";
 import { createLog, errorText } from "@searchsync/kafka";
 import { createSearchClient } from "@searchsync/search";
 import { runIndexer } from "./index.ts";
+import { readActiveIndexes, superviseIndexes } from "./supervisor.ts";
 
-const { values } = parseArgs({ options: { index: { type: "string", default: FIRST_INDEX } } });
+// Without --index, it follows pipeline.index_build and keeps every active index up to date.
+const { values } = parseArgs({ options: { index: { type: "string" } } });
 
 const config = loadConfig();
 const log = createLog("indexer");
@@ -14,15 +16,20 @@ const search = createSearchClient(config.OPENSEARCH_URL);
 const stop = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stop.abort());
 
+const runIndex = (index: string, signal: AbortSignal) =>
+  runIndexer({ pool, search, brokers: config.KAFKA_BROKERS, index, log, signal });
+
 try {
-  await runIndexer({
-    pool,
-    search,
-    brokers: config.KAFKA_BROKERS,
-    index: values.index,
-    log,
-    signal: stop.signal,
-  });
+  if (values.index !== undefined) {
+    await runIndex(values.index, stop.signal);
+  } else {
+    await superviseIndexes({
+      readActive: () => readActiveIndexes(pool),
+      runIndex,
+      log,
+      signal: stop.signal,
+    });
+  }
   log("info", "Stopped");
 } catch (error) {
   log("error", "The indexer cannot continue", { error: errorText(error) });

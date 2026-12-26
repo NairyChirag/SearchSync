@@ -36,7 +36,7 @@ export interface RouterOptions {
 /** Turns row changes into dirty messages until the signal aborts. Rejects if it cannot go on. */
 export async function runRouter(options: RouterOptions): Promise<void> {
   const { pool, brokers, log, signal, tuning } = options;
-  const { pageSize = 1_000, visibilityTimeoutMs = 30_000 } = options;
+  const { pageSize = 1_000, visibilityTimeoutMs = 60_000 } = options;
   const publisher = await createDirtyPublisher(brokers, log);
 
   const route = async (messages: Message[]): Promise<void> => {

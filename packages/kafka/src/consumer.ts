@@ -57,6 +57,11 @@ export async function consumeBatches(
   const consumer = await connect(options);
   // Messages of partitions that were assigned while a batch was being handled.
   let early: Message[] = [];
+  let mayBePaused = false;
+  // A partition that is taken away while paused is still paused when it comes back.
+  consumer.on("rebalance", () => {
+    mayBePaused = true;
+  });
 
   const poll = (limit: number): Promise<Message[]> =>
     new Promise((resolve, reject) => {
@@ -73,6 +78,10 @@ export async function consumeBatches(
     early = [];
     let deadline = batch.length > 0 ? Date.now() + lingerMs : Number.POSITIVE_INFINITY;
     while (!signal.aborted && batch.length < maxMessages && Date.now() < deadline) {
+      if (mayBePaused) {
+        mayBePaused = false;
+        consumer.resume(consumer.assignments());
+      }
       const messages = await poll(maxMessages - batch.length);
       if (messages.length === 0) {
         await sleep(Math.min(IDLE_POLL_MS, lingerMs));
@@ -95,14 +104,12 @@ export async function consumeBatches(
       Promise.race([finished, sleep(ms, undefined, { ref: false })]);
 
     await finishedWithin(pauseAfterMs);
-    if (running) {
-      while (running) {
-        // Every time, because a rebalance hands out partitions that are not paused.
-        consumer.pause(consumer.assignments());
-        early.push(...(await poll(maxMessages)));
-        await finishedWithin(KEEP_ALIVE_MS);
-      }
-      consumer.resume(consumer.assignments());
+    while (running) {
+      // Every time, because a rebalance can add partitions that are not paused.
+      consumer.pause(consumer.assignments());
+      mayBePaused = true;
+      early.push(...(await poll(maxMessages)));
+      await finishedWithin(KEEP_ALIVE_MS);
     }
     await work;
   };
@@ -156,16 +163,22 @@ async function connect(options: ConsumeOptions): Promise<KafkaConsumer> {
 
 /** Does not wait for the broker: a lost commit only means repeated messages. */
 function commit(consumer: KafkaConsumer, batch: readonly Message[], log: Log): void {
+  // A partition that was taken away has a new owner, whose later commit this would undo.
+  const assigned = new Set(consumer.assignments().map(partitionKey));
   const next = new Map<string, { topic: string; partition: number; offset: number }>();
   for (const { topic, partition, offset } of batch) {
-    const key = `${topic}/${partition}`;
-    if (offset >= (next.get(key)?.offset ?? 0)) {
+    const key = partitionKey({ topic, partition });
+    if (assigned.has(key) && offset >= (next.get(key)?.offset ?? 0)) {
       next.set(key, { topic, partition, offset: offset + 1 });
     }
   }
+  if (next.size === 0) return;
   try {
     consumer.commit([...next.values()]);
   } catch (error) {
     log("warn", "Commit failed, messages may repeat", { error: errorText(error) });
   }
 }
+
+const partitionKey = ({ topic, partition }: { topic: string; partition: number }): string =>
+  `${topic}/${partition}`;
