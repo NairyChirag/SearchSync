@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "vitest
 import { createPool, migrate } from "./index.ts";
 
 const migrations = fileURLToPath(new URL("../../../db/migrations", import.meta.url));
+const allFiles = (await readdir(migrations)).sort();
 let container: StartedPostgreSqlContainer;
 let admin: Pool;
 let pool: Pool;
@@ -46,7 +47,7 @@ test("applies the project's migrations once, from any working directory", async 
   const cwd = process.cwd();
   process.chdir(tmpdir());
   try {
-    expect(await migrate(url)).toEqual(["0001_domain.sql", "0002_replication.sql"]);
+    expect(await migrate(url)).toEqual(allFiles);
     expect(await migrate(url)).toEqual([]);
   } finally {
     process.chdir(cwd);
@@ -55,7 +56,7 @@ test("applies the project's migrations once, from any working directory", async 
 
 test("concurrent runners apply each file once between them", async () => {
   const results = await Promise.all(Array.from({ length: 5 }, () => migrate(url)));
-  expect(results.flat().sort()).toEqual(["0001_domain.sql", "0002_replication.sql"]);
+  expect(results.flat().sort()).toEqual(allFiles);
 });
 
 test("rejects a changed file without applying anything new", async () => {

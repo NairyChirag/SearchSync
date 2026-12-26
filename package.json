@@ -25,6 +25,7 @@
     "start:indexer": "node services/indexer/src/main.ts",
     "start:search-api": "node services/search-api/src/main.ts",
     "reindex": "node services/reindexer/src/cli.ts",
+    "unpark": "node services/indexer/src/unpark.ts",
     "compare": "node tools/compare/src/cli.ts"
   },
   "devDependencies": {
