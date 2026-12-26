@@ -14,5 +14,8 @@
     "@searchsync/search": "0.0.0",
     "@searchsync/versioning": "0.0.0",
     "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@searchsync/generator": "0.0.0"
   }
 }
