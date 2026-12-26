@@ -4,7 +4,7 @@ import { Client } from "pg";
 const PLUGIN = "pgoutput";
 
 // Any fixed number works, as long as nothing else in this database locks the same one.
-const SETUP_LOCK = 7_326_002;
+const SETUP_LOCK = 7_326_003;
 
 /** The slot as Postgres reports it. */
 export interface Slot {
