@@ -67,12 +67,11 @@ async function remove(
   await markRetired(pool, index);
   const group = indexerGroup(index);
   const deadline = Date.now() + leaveTimeoutMs;
-  for (let left = await topics.memberCount(group); left > 0; ) {
+  while (await topics.isInUse(group)) {
     if (Date.now() >= deadline) {
-      throw new Error(`${left} consumers still use ${index}. Stop them and run this again`);
+      throw new Error(`Something still consumes for ${index}. Stop it and run this again`);
     }
     await sleep(pollMs, undefined, { signal });
-    left = await topics.memberCount(group);
   }
   await deleteIndex(search, index);
   await topics.deleteGroup(group);

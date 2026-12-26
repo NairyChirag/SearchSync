@@ -15,7 +15,8 @@ export interface DirtyTopics {
   progress(group: string): Promise<PartitionProgress[]>;
   /** Sets the position of a group without members. */
   commit(group: string, offsets: Offsets): Promise<void>;
-  memberCount(group: string): Promise<number>;
+  /** Whether anything consumes with this group. */
+  isInUse(group: string): Promise<boolean>;
   /** Does nothing if the group does not exist. */
   deleteGroup(group: string): Promise<void>;
   close(): Promise<void>;
@@ -32,13 +33,14 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
   const admin = kafka.admin();
   await admin.connect();
 
-  const memberCount = async (group: string): Promise<number> => {
-    const { groups } = await admin.describeGroups([group], { timeout: TIMEOUT_MS });
-    const [description] = groups;
-    if (!description || description.error) {
-      throw new Error(`Cannot describe group ${group}: ${description?.error?.message}`);
-    }
-    return description.members.length;
+  // Not describeGroups: in version 1.11.1 it crashes the process when the broker answers late.
+  const isInUse = async (group: string): Promise<boolean> => {
+    const { groups, errors } = await admin.listGroups({ timeout: TIMEOUT_MS });
+    // The list can be incomplete, and a missing group would look unused.
+    if (errors.length > 0) throw new Error(`Cannot list the groups: ${errors[0]?.message}`);
+    const state = groups.find(({ groupId }) => groupId === group)?.state;
+    const { EMPTY, DEAD } = kafkaClient.KafkaJS.ConsumerGroupStates;
+    return state !== undefined && state !== EMPTY && state !== DEAD;
   };
 
   const watermarks = async (topic: string) => {
@@ -53,7 +55,7 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
   };
 
   return {
-    memberCount,
+    isInUse,
 
     async endOffsets() {
       const offsets: Offsets = {};
@@ -68,7 +70,7 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
 
     async commit(group, offsets) {
       // Redpanda lets an outsider overwrite the offsets of a group that is in use.
-      if ((await memberCount(group)) > 0) {
+      if (await isInUse(group)) {
         throw new Error(`Refusing to set the offsets of ${group}: something is consuming with it`);
       }
       // The admin client cannot set offsets. A consumer that never subscribes can, and it does

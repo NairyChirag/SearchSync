@@ -38,8 +38,8 @@ export async function waitUntilCaughtUp(
     while (!hasReached(progress, ends)) {
       if (Date.now() >= deadline) {
         throw new Error(
-          `${index} is not caught up: ${lagOf(progress)} messages left and ` +
-            `${await topics.memberCount(group)} consumers after ${catchUpTimeoutMs} ms`,
+          `${index} is not caught up: ${lagOf(progress)} messages left after ` +
+            `${catchUpTimeoutMs} ms${(await topics.isInUse(group)) ? "" : ", and nothing consumes them"}`,
         );
       }
       await sleep(pollMs, undefined, { signal });
@@ -47,16 +47,16 @@ export async function waitUntilCaughtUp(
     }
 
     const delayMs = Date.now() - markedAt;
-    const consumers = await topics.memberCount(group);
-    if (consumers > 0 && delayMs <= maxDelayMs) {
+    const inUse = await topics.isInUse(group);
+    if (inUse && delayMs <= maxDelayMs) {
       log("info", "Caught up", { index, delayMs, lag: lagOf(progress) });
       return;
     }
     if (Date.now() >= deadline) {
       throw new Error(
-        consumers === 0
-          ? `Nothing consumes for ${index}. Is the indexer running?`
-          : `${index} stays ${delayMs} ms behind, more than the allowed ${maxDelayMs} ms`,
+        inUse
+          ? `${index} stays ${delayMs} ms behind, more than the allowed ${maxDelayMs} ms`
+          : `Nothing consumes for ${index}. Is the indexer running?`,
       );
     }
     await sleep(pollMs, undefined, { signal });

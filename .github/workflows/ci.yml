@@ -24,7 +24,7 @@ jobs:
   integration:
     name: Integration tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -52,3 +52,28 @@ jobs:
         run: |
           docker compose ps --all
           docker compose logs --no-color --timestamps
+
+  faults:
+    name: Faults ${{ matrix.faults }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        faults: ["1 2 3", "4 6 8 9", "7 10 11", "12 13 14"]
+    env:
+      SEED_SCALE: small
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: docker compose up -d --build --wait --wait-timeout 300
+      - run: npm run fault -- ${{ matrix.faults }}
+      - name: Container logs
+        if: failure()
+        run: |
+          docker compose ps --all
+          docker compose logs --no-color --timestamps --tail 500

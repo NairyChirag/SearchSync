@@ -15,7 +15,7 @@ export interface IndexStatus {
   switchedAt: Date | null;
   /** Unread messages in both dirty topics. Null for a retired index. */
   lag: number | null;
-  consumers: number | null;
+  inUse: boolean | null;
   /** Only while backfilling. */
   backfill?: BackfillStatus;
 }
@@ -53,7 +53,7 @@ export async function readStatus(deps: ReindexDeps, sampleMs = 3_000): Promise<I
         startedAt,
         switchedAt,
         lag: used ? lagOf(await topics.progress(group)) : null,
-        consumers: used ? await topics.memberCount(group) : null,
+        inUse: used ? await topics.isInUse(group) : null,
       };
       if (state === "backfilling") {
         const remaining = await countProducts(pool, build.lastProductId);

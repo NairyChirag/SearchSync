@@ -215,7 +215,7 @@ describe("build", () => {
       await consumer.subscribe({ topic: "dirty.live" });
       await consumer.run({ eachMessage: async () => {} });
       await vi.waitFor(
-        async () => expect(await deps.topics.memberCount(indexerGroup(INDEX))).toBe(1),
+        async () => expect(await deps.topics.isInUse(indexerGroup(INDEX))).toBe(true),
         { timeout: 30_000 },
       );
       await expect(build(deps, small)).rejects.toThrow(/something is consuming/);

@@ -2,6 +2,7 @@ import { createServer } from "node:net";
 import kafkaClient from "@confluentinc/kafka-javascript";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll } from "vitest";
+import { createLagReader, type LagReader } from "../src/lag.ts";
 
 export interface TestMessage {
   key: string;
@@ -20,6 +21,7 @@ const { Kafka, logLevel } = kafkaClient.KafkaJS;
 
 /** One Redpanda container for the calling test file. */
 export function useRedpanda(): TestRedpanda {
+  let reader: LagReader;
   let brokers: string;
   let container: StartedTestContainer;
   let admin: ReturnType<InstanceType<typeof Kafka>["admin"]>;
@@ -46,12 +48,13 @@ export function useRedpanda(): TestRedpanda {
       .start();
     const kafka = new Kafka({ kafkaJS: { brokers: [brokers], logLevel: logLevel.ERROR } });
     admin = kafka.admin();
+    reader = createLagReader(brokers);
     producer = kafka.producer();
     await Promise.all([admin.connect(), producer.connect()]);
   });
 
   afterAll(async () => {
-    await Promise.all([admin?.disconnect(), producer?.disconnect()]);
+    await Promise.all([admin?.disconnect(), producer?.disconnect(), reader?.close()]);
     await container?.stop();
   });
 
@@ -66,16 +69,8 @@ export function useRedpanda(): TestRedpanda {
       await producer.send({ topic, messages });
     },
     async lag(group, topics) {
-      const committed = await admin.fetchOffsets({ groupId: group, topics: [...topics] });
-      let lag = 0;
-      for (const topic of topics) {
-        const done = committed.find((entry) => entry.topic === topic)?.partitions ?? [];
-        for (const { partition, high } of await admin.fetchTopicOffsets(topic)) {
-          const offset = Number(done.find((entry) => entry.partition === partition)?.offset ?? 0);
-          lag += Number(high) - Math.max(0, offset);
-        }
-      }
-      return lag;
+      const lags = await reader.read(group, topics);
+      return [...lags.values()].reduce((sum, messages) => sum + messages, 0);
     },
   };
 }

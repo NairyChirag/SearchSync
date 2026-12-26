@@ -106,7 +106,7 @@ const commands: Record<string, (deps: ReindexDeps) => Promise<unknown>> = {
 
 function printStatus(statuses: IndexStatus[]): void {
   if (statuses.length === 0) console.log("There are no indexes yet");
-  for (const { index, state, hasAlias, productsWritten, lag, consumers, backfill } of statuses) {
+  for (const { index, state, hasAlias, productsWritten, lag, inUse, backfill } of statuses) {
     const parts = [`${index}: ${state}${hasAlias ? ", serves searches" : ""}`];
     parts.push(`${productsWritten} products written by the backfill`);
     if (backfill) {
@@ -118,7 +118,8 @@ function printStatus(statuses: IndexStatus[]): void {
           : `done in about ${Math.ceil(secondsLeft / 60)} min`,
       );
     }
-    if (lag !== null) parts.push(`${lag} messages behind, ${consumers} consumers`);
+    if (lag !== null)
+      parts.push(`${lag} messages behind, ${inUse ? "being consumed" : "NOT being consumed"}`);
     console.log(parts.join("; "));
   }
 }
