@@ -1,0 +1,99 @@
+# Decisions
+
+Each entry: context, options, choice, consequence.
+
+## 1. Capture changes from the WAL
+
+**Context.** Every committed change must reach search, even if a process dies right after the commit.
+
+**Options.**
+- Write to both systems from the app. Not atomic: one write can fail and nothing notices.
+- Transactional outbox: the app also inserts an event row in the same transaction. Atomic, and events can be designed freely, but every writer must remember to do it, and manual SQL or a bulk script bypasses it.
+- Read the WAL with Debezium. Catches every committed change, whoever made it.
+
+**Choice.** The WAL.
+
+**Consequence.** The write API knows nothing about search. In return we depend on a replication slot, which can fill the disk if its reader stops, and we see table rows rather than business events.
+
+## 2. Messages say "dirty", not what changed
+
+**Context.** One document is built from four tables, and messages can be repeated or reordered.
+
+**Options.** Carry the new data in the message and join in a stream processor, or carry only the product ID and re-read from Postgres.
+
+**Choice.** Re-read.
+
+**Consequence.** Duplicates and reordering are harmless, and joins stay in SQL. It costs extra reads on Postgres, which we have to measure.
+
+## 3. The router waits until a change is visible
+
+**Context.** The original spec assumed that once a change's message arrives, any later read sees that change. Postgres does not promise this: a commit is written to the WAL, where Debezium can read it, before it becomes visible to other sessions (PostgreSQL bug #19733, with no fix found as of December 2026). An update could then be lost:
+
+1. Change C arrives before it is visible. Worker A takes version 10, reads, does not see C and waits.
+2. Worker B, handling another message for the same product, takes version 11, also reads without C, and writes.
+3. A re-reads, now sees C, and writes with version 10. It is rejected as stale, and a rejection counts as done.
+
+**Options.**
+- Compare `row_version` and re-read, as first specified. Loses the update above, and misses deletes.
+- Take a new version for each re-read. Makes the window smaller but does not close it.
+- `SELECT ... FOR SHARE`. Waits for the writer, but cannot wait for a row that was inserted and is not visible yet.
+- Check visibility in the same statement that takes the version, in the indexer. Correct, but every consumer needs the transaction IDs and the check.
+- Wait once, in the router, before publishing.
+
+**Choice.** Wait in the router, using `pg_xact_status`. It is better than `pg_visible_in_snapshot` because it can also tell us that a transaction was aborted or is unknown, which means the database was restored or failed over.
+
+**Consequence.** The indexer, fan-out worker and backfill need no check of their own. The router makes one small extra query per batch and waits for the slowest commit in it.
+
+## 4. Deleting a category or seller in use is refused
+
+**Context.** Deleting a category with 200,000 products would produce 200,000 link-row deletes. Each looks like a small change, so they would all go to the live lane.
+
+**Options.** Cascade and detect large transactions in the router, or refuse.
+
+**Choice.** Refuse, with `ON DELETE RESTRICT`.
+
+**Consequence.** Products must be moved first. One SQL statement that updates very many products directly still floods the live lane; this is a known limit of v1.
+
+## 5. Setup creates the replication slot and remembers it
+
+**Context.** A slot keeps WAL from the moment it exists. And if Debezium has no stored offset, it silently creates a missing slot, which would hide lost changes.
+
+**Options.** Let Debezium create it, create it in a migration, or create it in a setup step after the first data load.
+
+**Choice.** A setup step that also records the slot in `pipeline.replication_slot`.
+
+**Consequence.** The first load does not pass through the change stream. If the recorded slot is missing, setup stops and points to the runbook.
+
+## 6. JSON messages checked with zod
+
+**Options.** Avro or Protobuf with a schema registry, or JSON.
+
+**Choice.** JSON. One team owns every producer and consumer, so a registry would be another service without a problem to solve.
+
+**Consequence.** Larger messages, and compatibility is our responsibility: messages carry a version field. IDs are strings, because a JavaScript number cannot hold every `bigint`.
+
+## 7. Plain SQL and a small migration runner
+
+**Options.** An ORM, a migration library, or SQL files with a small runner.
+
+**Choice.** SQL files. The interesting parts of this project are SQL.
+
+**Consequence.** We maintain the runner ourselves, and there are no down migrations.
+
+## 8. Node runs the TypeScript files directly
+
+**Options.** Compile to JavaScript, use a loader such as tsx, or use Node's built-in type stripping.
+
+**Choice.** Type stripping, with `tsc` only checking types.
+
+**Consequence.** No build step. Syntax that needs compiling, such as enums and parameter properties, is not allowed. Workspace packages must stay symlinked, because Node refuses to strip types inside `node_modules`.
+
+## 9. Two data nodes and one small manager node for failure tests
+
+**Context.** The development machine has 16 GB of memory.
+
+**Options.** Three full nodes; two nodes; or two data nodes plus a small manager-eligible node without data.
+
+**Choice.** The last one. With only two manager-eligible nodes, losing one can leave the cluster without a majority.
+
+**Consequence.** Any single node can be lost. With one data node down there is one copy of the data.
