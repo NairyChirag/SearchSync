@@ -97,3 +97,13 @@ Each entry: context, options, choice, consequence.
 **Choice.** The last one. With only two manager-eligible nodes, losing one can leave the cluster without a majority.
 
 **Consequence.** Any single node can be lost. With one data node down there is one copy of the data.
+
+## 10. Accept the audit warning for `tar`
+
+**Context.** `npm audit` reports `tar` 7, which the installer of `@confluentinc/kafka-javascript` uses to unpack its prebuilt library.
+
+**Options.** Force `tar` 8, build the native library ourselves, or accept the warning.
+
+**Choice.** Accept it. Forcing version 8 broke the install.
+
+**Consequence.** The package runs only during `npm ci`, and only on Confluent's release file, downloaded over HTTPS. Check again when the client is upgraded.
