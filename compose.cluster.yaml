@@ -1,0 +1,51 @@
+# Three OpenSearch nodes, so that one can be lost (fault 5). Needs about 1.5 GB more memory.
+# SEED_SCALE=small docker compose -f compose.yaml -f compose.cluster.yaml up -d --build --wait
+x-cluster: &cluster
+  cluster.name: searchsync
+  discovery.type: zen
+  discovery.seed_hosts: opensearch,opensearch-2,opensearch-manager
+  cluster.initial_cluster_manager_nodes: opensearch,opensearch-2,opensearch-manager
+  DISABLE_SECURITY_PLUGIN: "true"
+  DISABLE_INSTALL_DEMO_CONFIG: "true"
+  action.auto_create_index: "false"
+
+x-both-nodes: &both-nodes
+  environment:
+    OPENSEARCH_URL: http://opensearch:9200,http://opensearch-2:9200
+
+services:
+  opensearch:
+    environment:
+      <<: *cluster
+      node.name: opensearch
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    mem_limit: 1200m
+
+  opensearch-2:
+    image: opensearchproject/opensearch:3.10.1
+    environment:
+      <<: *cluster
+      node.name: opensearch-2
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    mem_limit: 1200m
+    volumes: ["opensearch-2-data:/usr/share/opensearch/data"]
+
+  # Holds no data. It only votes, so that losing one of the others leaves a majority.
+  opensearch-manager:
+    image: opensearchproject/opensearch:3.10.1
+    environment:
+      <<: *cluster
+      node.name: opensearch-manager
+      node.roles: cluster_manager
+      OPENSEARCH_JAVA_OPTS: -Xms256m -Xmx256m
+    mem_limit: 700m
+
+  init: *both-nodes
+  indexer: *both-nodes
+  reconciler: *both-nodes
+  monitor: *both-nodes
+  first-load: *both-nodes
+  search-api: *both-nodes
+
+volumes:
+  opensearch-2-data:

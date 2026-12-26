@@ -29,3 +29,20 @@ Likely questions, without answers. The quiz happens once, when development is fi
 - Why is deleting a category that is in use refused?
 - Which indexes does fan-out need, and why in that column order?
 - Why do only `seller` and `category` have a full replica identity?
+
+## Load and failure
+- Why do live and bulk changes have separate topics and separate consumers?
+- The indexer halves its requests on a 429 and adds slowly afterwards. Why not the other way round?
+- Why may one live request always start, whatever the limit is?
+- A fan-out job saves its position after publishing. What happens if it crashes in between?
+- Why does an OpenSearch outage park nothing, while a mapping error parks at once?
+- The broker acknowledged a message and then lost it. How can that happen, and what prevents it?
+- A consumer was down for longer than the topic keeps messages. What do you see, and what do you do?
+
+## Reindexing and drift
+- How does a reindex miss nothing while products keep changing?
+- What makes the switch between two indexes safe, and how do you go back?
+- How does the reconciler tell real drift from a change that is still in flight?
+- Why must a tombstone be kept for longer than the topics keep messages?
+- Why does the cleanup check that a tombstone is unchanged before it deletes it?
+- Freshness is measured with a real product and a real search. What would lag alone not show?

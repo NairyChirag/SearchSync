@@ -107,3 +107,55 @@ Each entry: context, options, choice, consequence.
 **Choice.** Accept it. Forcing version 8 broke the install.
 
 **Consequence.** The package runs only during `npm ci`, and only on Confluent's release file, downloaded over HTTPS. Check again when the client is upgraded.
+
+## 11. Live and bulk changes have their own consumers
+
+**Context.** With one consumer, a live change waits behind whatever bulk batch is being written. With two independent limits, neither would notice that the other overloads OpenSearch.
+
+**Choice.** The indexer runs one consumer for `dirty.live` and one for `dirty.bulk`, and both share one limit on requests to OpenSearch. Bulk work always leaves one place free, and one live request may start whatever the limit is. The limit halves on a 429 and grows by about one per round of successes.
+
+**Consequence.** Two Kafka clients per index, and bulk work never uses the full limit.
+
+## 12. Large changes become jobs
+
+**Context.** The router would otherwise stand still for the whole expansion, and a crash would start it again from the beginning. Saving the position after publishing means that a crash repeats a page, which is harmless, and never skips one.
+
+**Choice.** If a change affects more than 500 products, the router stores a job in Postgres. The fan-out worker publishes the products page by page and saves its position after each acknowledged page.
+
+## 13. The reconciler ignores products that keep changing
+
+**Context.** A busy product can always be a moment behind. Reporting it would fill the drift table with false alarms, and real drift would be missed among them.
+
+**Choice.** A difference counts as drift only if it remains after every change so far was delivered, **and** the product did not change in Postgres in the meantime. A product that did change is looked at again in the next pass.
+
+## 14. Redpanda writes to disk before it acknowledges
+
+**Context.** In the default development mode, killing the broker lost 14 to 50 acknowledged messages in 3 of 3 tries. Nothing would send them again. Fault 14 kills the broker repeatedly under load and then compares every document.
+
+**Choice.** Write caching is off and `fsync` is on, although `dev-container` mode does the opposite.
+
+**Consequence.** Slower acknowledgements.
+
+## 15. No consumer group calls through the Kafka admin client
+
+**Context.** In `@confluentinc/kafka-javascript` 1.11.1, two admin calls end the whole Node process if the broker answers late or goes away: `fetchOffsets` fails an assertion, and `describeGroups` reads a missing field (6 of 6 tries). The monitor would die exactly when it is needed. Crash dumps from the test suite led to both.
+
+**Choice.** Lag is read with a consumer that never subscribes, and whether a group is in use comes from the list of groups.
+
+**Consequence.** Check again when the library fixes them.
+
+## 16. The monitor measures freshness from outside
+
+**Context.** Lag can be zero while search is stale, for example if the alias points at the wrong index. During an outage no measurement ever finishes, so only the waiting time shows it.
+
+**Choice.** A separate service changes an archived product every few seconds and searches for it. It reports the time each change took, and how long the current one has been waiting.
+
+**Consequence.** One product in the catalogue that is not for sale. Because it never stops changing, exact comparisons need the monitor to be stopped.
+
+## 17. Our own proxy for the overload test
+
+**Context.** The spec names Toxiproxy for faults. It works on TCP connections, so it can delay or cut them, but it cannot answer an HTTP request with 429.
+
+**Choice.** A small HTTP proxy in the fault lab that delays requests and refuses a share of them. Everything else is broken for real, by stopping, freezing or killing containers.
+
+**Consequence.** No extra service to run, and the proxy also counts how many requests were in progress at once.

@@ -3,6 +3,7 @@ import { DIRTY_BULK, DIRTY_LIVE, dirtyMessage, indexerGroup } from "@searchsync/
 import { bulkWrite } from "@searchsync/search";
 import { prepareWrites } from "@searchsync/versioning";
 import type { Lab } from "./lab.ts";
+import { percentile, summary } from "./numbers.ts";
 
 export interface Scenario {
   /** As in section 7 of the spec. Numbers above 13 are our own. */
@@ -39,15 +40,6 @@ async function renameLargestCategory(lab: Lab): Promise<void> {
   );
   lab.note(`Renamed a category with ${rows[0]?.products} products`);
 }
-
-function percentile(values: number[], part: number): number {
-  const sorted = values.toSorted((a, b) => a - b);
-  return sorted[Math.ceil(part * sorted.length) - 1] ?? Number.NaN;
-}
-
-const describe = (ms: number[]): string =>
-  `${percentile(ms, 0.5)} ms (p50), ${percentile(ms, 0.95)} ms (p95), ${Math.max(...ms)} ms ` +
-  `(slowest of ${ms.length})`;
 
 export const scenarios: Scenario[] = [
   {
@@ -147,7 +139,7 @@ export const scenarios: Scenario[] = [
             `${(seen.bulkRequests / elapsed).toFixed(1)} requests/s, ${seen.rejected} of ` +
               `${seen.bulkRequests} refused, at most ${seen.mostAtOnce} at once`,
           );
-          lab.note(`Live changes searchable after ${describe(probes)}`);
+          lab.note(`Live changes searchable after ${summary(probes)}`);
           if (seen.rejected === 0) throw new Error("The fault had no effect");
           // The limit is 8 when healthy. Each request takes 0.5 s, so 4 at once are 8 per second.
           if (seen.mostAtOnce > 4) throw new Error("The indexer did not slow down");
@@ -254,7 +246,7 @@ export const scenarios: Scenario[] = [
         await Promise.all([rename(), probe()]);
         times = await Promise.all(probes);
       });
-      lab.note(`During the fan-out, live changes were searchable after ${describe(times)}`);
+      lab.note(`During the fan-out, live changes were searchable after ${summary(times)}`);
       if (times.length < 20) throw new Error("Too few measurements");
       if (percentile(times, 0.95) > 5_000) throw new Error("The target is a p95 below 5 s");
       await lab.expectConverged();

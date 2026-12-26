@@ -66,7 +66,7 @@ export class Traffic {
   }
 
   start(): void {
-    const workers = Math.min(8, this.#perSecond);
+    const workers = Math.min(16, this.#perSecond);
     const intervalMs = (workers * 1000) / this.#perSecond;
     this.#workers = Array.from({ length: workers }, async () => {
       while (!this.#stop.signal.aborted) {
