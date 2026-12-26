@@ -7,7 +7,7 @@ import kafkaClient, {
 } from "@confluentinc/kafka-javascript";
 import { errorText, type Log } from "./log.ts";
 
-const IDLE_POLL_MS = 50;
+const IDLE_POLL_MS = 20;
 const KEEP_ALIVE_MS = 1_000;
 
 /** librdkafka's code for "you have been given these partitions"; the other one takes them away. */
@@ -84,7 +84,7 @@ export async function consumeBatches(
       }
       const messages = await poll(maxMessages - batch.length);
       if (messages.length === 0) {
-        await sleep(Math.min(IDLE_POLL_MS, lingerMs));
+        await sleep(IDLE_POLL_MS);
         continue;
       }
       if (batch.length === 0) deadline = Date.now() + lingerMs;
