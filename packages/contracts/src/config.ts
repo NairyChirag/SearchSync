@@ -16,6 +16,8 @@ const configSchema = z.object({
   KAFKA_BROKERS: z.string().default("127.0.0.1:19092"),
   CONNECT_URL: z.url().default("http://127.0.0.1:18083"),
   OPENSEARCH_URL: z.url().default("http://127.0.0.1:19200"),
+  WRITE_API_PORT: z.coerce.number().int().default(13001),
+  SEARCH_API_PORT: z.coerce.number().int().default(13002),
 });
 export type Config = z.infer<typeof configSchema>;
 

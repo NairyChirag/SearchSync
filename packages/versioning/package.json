@@ -1,0 +1,13 @@
+{
+  "name": "@searchsync/versioning",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@searchsync/contracts": "0.0.0",
+    "pg": "8.23.1"
+  }
+}

@@ -26,3 +26,7 @@ export const topics: readonly TopicSpec[] = [
   { name: DIRTY_LIVE, partitions: 12, retentionMs: 48 * HOUR_MS },
   { name: DIRTY_BULK, partitions: 12, retentionMs: 48 * HOUR_MS },
 ];
+
+/** Each index version consumes both dirty topics with its own group (spec 6.8). */
+export const indexerGroup = (index: string): string => `indexer.${index}`;
+export const ROUTER_GROUP = "router";

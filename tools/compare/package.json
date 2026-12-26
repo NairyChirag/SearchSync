@@ -1,0 +1,17 @@
+{
+  "name": "@searchsync/compare",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@opensearch-project/opensearch": "3.10.0",
+    "@searchsync/contracts": "0.0.0",
+    "@searchsync/db": "0.0.0",
+    "@searchsync/search": "0.0.0",
+    "@searchsync/versioning": "0.0.0",
+    "pg": "8.23.1"
+  }
+}

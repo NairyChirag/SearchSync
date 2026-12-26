@@ -7,6 +7,7 @@
   },
   "workspaces": [
     "packages/*",
+    "services/*",
     "tools/*"
   ],
   "scripts": {
@@ -18,7 +19,13 @@
     "db:migrate": "node packages/db/src/cli.ts",
     "seed": "node tools/generator/src/cli.ts",
     "setup:pipeline": "node tools/setup/src/cli.ts",
-    "smoke": "node tools/setup/src/smoke.ts"
+    "smoke": "node tools/setup/src/smoke.ts",
+    "start:write-api": "node services/write-api/src/main.ts",
+    "start:router": "node services/router/src/main.ts",
+    "start:indexer": "node services/indexer/src/main.ts",
+    "start:search-api": "node services/search-api/src/main.ts",
+    "reindex": "node services/reindexer/src/cli.ts",
+    "compare": "node tools/compare/src/cli.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",

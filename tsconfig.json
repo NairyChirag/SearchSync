@@ -16,5 +16,11 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["packages/**/*.ts", "tools/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
+  "include": [
+    "packages/**/*.ts",
+    "services/**/*.ts",
+    "tools/**/*.ts",
+    "tests/**/*.ts",
+    "vitest.config.ts"
+  ]
 }
