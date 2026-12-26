@@ -2,7 +2,6 @@ import { createServer } from "node:net";
 import kafkaClient from "@confluentinc/kafka-javascript";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll } from "vitest";
-import type { Log, LogLevel } from "../src/log.ts";
 
 export interface TestMessage {
   key: string;
@@ -88,20 +87,4 @@ export async function freePort(): Promise<number> {
   await new Promise((resolve) => server.close(resolve));
   if (address === null || typeof address === "string") throw new Error("No port");
   return address.port;
-}
-
-export interface LogEntry {
-  level: LogLevel;
-  message: string;
-  fields: Record<string, unknown>;
-}
-
-export function collectLogs(): { entries: LogEntry[]; log: Log } {
-  const entries: LogEntry[] = [];
-  return {
-    entries,
-    log: (level, message, fields = {}) => {
-      entries.push({ level, message, fields });
-    },
-  };
 }

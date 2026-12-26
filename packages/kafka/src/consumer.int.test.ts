@@ -1,7 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Message } from "@confluentinc/kafka-javascript";
 import { afterEach, expect, test, vi } from "vitest";
-import { collectLogs, type LogEntry, useRedpanda } from "../testing/redpanda.ts";
+import { collectLogs, type LogEntry } from "../testing/logs.ts";
+import { useRedpanda } from "../testing/redpanda.ts";
 import { type ConsumerTuning, consumeBatches } from "./consumer.ts";
 
 const redpanda = useRedpanda();
