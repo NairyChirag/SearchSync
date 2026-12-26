@@ -1,0 +1,157 @@
+# Local stack. Start everything from nothing: docker compose up -d --build --wait
+# Credentials are for local development only, and every port is open to this machine only.
+name: searchsync
+
+services:
+  postgres:
+    image: postgres:18.7
+    environment:
+      POSTGRES_DB: searchsync
+      POSTGRES_USER: searchsync
+      POSTGRES_PASSWORD: searchsync
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      # Without a limit, a stopped connector would let WAL fill the disk (spec 6.7).
+      - -c
+      - max_slot_wal_keep_size=8GB
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - maintenance_work_mem=128MB
+    shm_size: 256m
+    mem_limit: 1g
+    ports: ["127.0.0.1:15432:5432"]
+    # Since version 18 the image keeps its data in a versioned directory below this one.
+    volumes: ["postgres-data:/var/lib/postgresql"]
+    healthcheck:
+      # Over TCP: while the image initializes, its temporary server listens on the socket only.
+      test: pg_isready -h 127.0.0.1 -U searchsync -d searchsync
+      interval: 2s
+      timeout: 5s
+      retries: 100
+
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --kafka-addr=internal://0.0.0.0:9092,host://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,host://127.0.0.1:19092
+      # dev-container mode turns this on. A typo in a topic name must fail instead.
+      - --set
+      - redpanda.auto_create_topics_enabled=false
+    mem_limit: 1200m
+    ports: ["127.0.0.1:19092:19092"]
+    volumes: ["redpanda-data:/var/lib/redpanda/data"]
+    healthcheck:
+      test: rpk cluster health | grep -qE 'Healthy:.+true'
+      interval: 3s
+      timeout: 5s
+      retries: 100
+
+  connect:
+    image: quay.io/debezium/connect:3.8.0.Final
+    depends_on:
+      redpanda: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: searchsync-connect
+      CONFIG_STORAGE_TOPIC: connect.configs
+      OFFSET_STORAGE_TOPIC: connect.offsets
+      STATUS_STORAGE_TOPIC: connect.statuses
+      # How often the position in the WAL is saved. Everything after it is repeated after a crash,
+      # and setup waits for the first one. The default is 60 s.
+      OFFSET_FLUSH_INTERVAL_MS: 1000
+      HEAP_OPTS: -Xms256m -Xmx512m
+      # Find plugins by their manifests instead of scanning every class: a faster, smaller start.
+      CONNECT_PLUGIN_DISCOVERY: service_load
+      # Lets the connector config refer to the variables below as ${env:NAME}.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      SOURCE_DB_HOST: postgres
+      SOURCE_DB_PORT: 5432
+      SOURCE_DB_NAME: searchsync
+      SOURCE_DB_USER: searchsync
+      SOURCE_DB_PASSWORD: searchsync
+    mem_limit: 1g
+    ports: ["127.0.0.1:18083:8083"]
+    healthcheck:
+      test: curl -fsS http://localhost:8083/connectors
+      interval: 3s
+      timeout: 5s
+      retries: 100
+
+  opensearch:
+    image: opensearchproject/opensearch:3.10.1
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g
+      # A write must never create an index with a guessed mapping (spec 6.6).
+      action.auto_create_index: "false"
+      # The default limits are percentages. On a large, fairly full disk they would make indexes
+      # read-only while there is still plenty of space.
+      cluster.routing.allocation.disk.watermark.low: 3gb
+      cluster.routing.allocation.disk.watermark.high: 2gb
+      cluster.routing.allocation.disk.watermark.flood_stage: 1gb
+    mem_limit: 2g
+    ulimits:
+      nofile: 65536
+    ports: ["127.0.0.1:19200:9200"]
+    volumes: ["opensearch-data:/usr/share/opensearch/data"]
+    healthcheck:
+      test: curl -fsS "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s"
+      interval: 3s
+      timeout: 5s
+      retries: 100
+
+  # Runs once and exits: migrations, first data load, then topics, slot and connector.
+  # Every step can be repeated, so it also runs, and changes nothing, on later starts.
+  init:
+    build: .
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+      connect: { condition: service_healthy }
+      opensearch: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://searchsync:searchsync@postgres:5432/searchsync
+      KAFKA_BROKERS: redpanda:9092
+      CONNECT_URL: http://connect:8083
+      OPENSEARCH_URL: http://opensearch:9200
+      SEED_SCALE: ${SEED_SCALE:-tiny}
+    command:
+      - sh
+      - -ec
+      - |
+        npm run db:migrate
+        npm run seed -- --scale="$$SEED_SCALE" --if-empty
+        npm run setup:pipeline
+
+  # Makes `up --wait` wait for init and fail if it fails. For a one-shot service itself, --wait
+  # only checks that it has started. Any image already used here will do. Once there are real
+  # services that depend on init the same way, this one can go.
+  ready:
+    image: postgres:18.7
+    depends_on:
+      init: { condition: service_completed_successfully }
+    command: sleep infinity
+    init: true
+    mem_limit: 16m
+
+volumes:
+  postgres-data:
+  redpanda-data:
+  opensearch-data:

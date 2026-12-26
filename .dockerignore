@@ -1,0 +1,9 @@
+# Only what the init image copies.
+*
+!package.json
+!package-lock.json
+!packages
+!tools
+!db
+**/node_modules
+**/*.test.ts
