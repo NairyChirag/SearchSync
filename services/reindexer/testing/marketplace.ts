@@ -1,7 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Client } from "@opensearch-project/opensearch";
 import { DIRTY_BULK, DIRTY_LIVE } from "@searchsync/contracts";
-import { readDocuments } from "@searchsync/versioning";
 import type { Pool } from "pg";
 import type { TestRedpanda } from "./redpanda.ts";
 
@@ -78,31 +76,3 @@ export class Marketplace {
     };
   }
 }
-
-/** Every product that is wrong in the index: product id -> [in Postgres, in the index]. */
-export async function compareEverything(
-  pool: Pool,
-  search: Client,
-  index: string,
-): Promise<Record<string, unknown[]>> {
-  await search.indices.refresh({ index });
-  const { body } = await search.search({ index, body: { size: 10_000 } });
-  const stored = new Map(body.hits.hits.map((hit) => [String(hit._id), hit._source]));
-  const { rows } = await pool.query<{ id: string }>("SELECT id FROM product");
-  const products = await readDocuments(
-    pool,
-    rows.map((row) => row.id),
-  );
-
-  const wrong: Record<string, unknown[]> = {};
-  for (const id of new Set([...stored.keys(), ...products.keys()])) {
-    const [product, document] = [products.get(id), stored.get(id) as Record<string, unknown>];
-    const same = product
-      ? document && fields(product) === fields(document)
-      : document.deleted === true;
-    if (!same) wrong[id] = [product, document];
-  }
-  return wrong;
-}
-
-const fields = (document: object): string => JSON.stringify(Object.entries(document).sort());

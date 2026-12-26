@@ -1,4 +1,5 @@
 import type { Client } from "@opensearch-project/opensearch";
+import { compare, type Difference } from "@searchsync/compare";
 import { REPLICATION_SLOT } from "@searchsync/contracts";
 import { generate } from "@searchsync/generator";
 import { createSearchClient } from "@searchsync/search";
@@ -9,7 +10,7 @@ import { usePostgres } from "../../../tests/support/postgres.ts";
 import type { ReindexDeps } from "../src/deps.ts";
 import { connectTopics, type DirtyTopics } from "../src/topics.ts";
 import { startIndexer, type TestIndexer } from "./indexer.ts";
-import { compareEverything, Marketplace } from "./marketplace.ts";
+import { Marketplace } from "./marketplace.ts";
 import { startRedpanda, type TestRedpanda } from "./redpanda.ts";
 
 export interface Scenario {
@@ -19,10 +20,10 @@ export interface Scenario {
   market: Marketplace;
   /** What a process started with these talks to the same services. */
   environment: Record<string, string>;
-  logged: string[];
   /** Stopped automatically after the test. */
   startIndexer(): TestIndexer;
-  wrongDocuments(index: string): Promise<Record<string, unknown[]>>;
+  /** Checks every document. */
+  differences(index: string): Promise<Difference[]>;
 }
 
 /** One set of containers for the calling test file. Every scenario starts without indexes. */
@@ -86,13 +87,11 @@ export function useEnvironment(): { scenario(): Promise<Scenario>; redpanda(): T
          WHERE NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1::text)`,
         [REPLICATION_SLOT],
       );
-      const logged: string[] = [];
       const deps: ReindexDeps = {
         pool,
         search,
         topics,
-        log: (level, message, fields) =>
-          logged.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+        log: () => {},
         signal: new AbortController().signal,
       };
       return {
@@ -105,13 +104,12 @@ export function useEnvironment(): { scenario(): Promise<Scenario>; redpanda(): T
           KAFKA_BROKERS: redpanda.brokers,
           OPENSEARCH_URL: searchUrl,
         },
-        logged,
         startIndexer() {
           const indexer = startIndexer(pool, search, redpanda.kafka);
           indexers.push(indexer);
           return indexer;
         },
-        wrongDocuments: (index) => compareEverything(pool, search, index),
+        differences: async (index) => (await compare(pool, search, index)).examples,
       };
     },
   };

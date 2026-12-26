@@ -104,9 +104,9 @@ describe("switching", () => {
 
     // Switching again waits until everything has arrived.
     await switchTo(deps, NEXT, quick);
-    expect(await scenario.wrongDocuments(NEXT)).toEqual({});
+    expect(await scenario.differences(NEXT)).toEqual([]);
     await rollback(deps, quick);
-    expect(await scenario.wrongDocuments(FIRST_INDEX)).toEqual({});
+    expect(await scenario.differences(FIRST_INDEX)).toEqual([]);
     expect((await pool.query("SELECT FROM pipeline.parked_document")).rowCount).toBe(0);
   });
 
@@ -168,7 +168,7 @@ describe("a switch is refused", () => {
 
     scenario.startIndexer();
     await switchTo(deps, NEXT, quick);
-    expect(await scenario.wrongDocuments(NEXT)).toEqual({});
+    expect(await scenario.differences(NEXT)).toEqual([]);
   });
 
   test("when documents are wrong, missing or left over", async () => {

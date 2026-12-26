@@ -1,5 +1,6 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { text } from "node:stream/consumers";
 import { indexerGroup } from "@searchsync/contracts";
 import { describe, expect, test, vi } from "vitest";
 import { repositoryRoot } from "../../../tests/support/postgres.ts";
@@ -60,7 +61,7 @@ describe("a build that crashes", () => {
     if (interrupted) expect(finished?.startOffsets).toEqual(interrupted.startOffsets);
 
     await caughtUp(scenario);
-    expect(await scenario.wrongDocuments(INDEX)).toEqual({});
+    expect(await scenario.differences(INDEX)).toEqual([]);
   });
 });
 
@@ -79,11 +80,11 @@ describe("build", () => {
     } finally {
       spy.mockRestore();
     }
-    expect(Object.keys(await scenario.wrongDocuments(INDEX))).toEqual(["1"]);
+    expect(await scenario.differences(INDEX)).toEqual([{ productId: "1", kind: "extra" }]);
 
     scenario.startIndexer();
     await caughtUp(scenario);
-    expect(await scenario.wrongDocuments(INDEX)).toEqual({});
+    expect(await scenario.differences(INDEX)).toEqual([]);
     expect((await search.get({ index: INDEX, id: "1" })).body._source).toMatchObject({
       deleted: true,
     });
@@ -95,11 +96,11 @@ describe("build", () => {
     const { pool, market } = scenario;
     scenario.startIndexer();
     const traffic = market.startTraffic();
-    const run = (...args: string[]): ChildProcess =>
+    const run = (...args: string[]) =>
       spawn(process.execPath, ["services/reindexer/src/cli.ts", ...args], {
         cwd: repositoryRoot,
         env: { ...process.env, ...scenario.environment },
-        stdio: ["ignore", "ignore", "inherit"],
+        stdio: ["ignore", "pipe", "inherit"],
       });
 
     const first = run("build", `--index=${INDEX}`, "--max-rate=100");
@@ -118,14 +119,17 @@ describe("build", () => {
     expect(status?.backfill?.remaining).toBeGreaterThan(0);
 
     const second = run("build", `--index=${INDEX}`);
-    expect(await once(second, "exit")).toEqual([0, null]);
+    const [output, exit] = await Promise.all([text(second.stdout), once(second, "exit")]);
+    expect(exit).toEqual([0, null]);
+    expect(output).toContain("Resuming the backfill");
+    expect(await text(run("status").stdout)).toContain(`${INDEX}: catching_up;`);
     const finished = await findBuild(pool, INDEX);
     expect(finished?.state).toBe("catching_up");
     expect(Number(finished?.lastProductId)).toBeGreaterThan(checkpoint);
 
     expect(await traffic.stop()).toBeGreaterThan(0);
     await caughtUp(scenario);
-    expect(await scenario.wrongDocuments(INDEX)).toEqual({});
+    expect(await scenario.differences(INDEX)).toEqual([]);
   });
 
   test("restores the settings of the mapping file, and nothing sees the index before", async () => {
