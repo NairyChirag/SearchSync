@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { loadConfig } from "@searchsync/contracts";
 import { createPool } from "@searchsync/db";
-import { createLagReader, createLog, errorText, type LagReader } from "@searchsync/kafka";
+import { createLagReader, createLog, errorText } from "@searchsync/kafka";
 import { Gauge, Histogram, serveMetrics } from "@searchsync/metrics";
 import { createSearchClient } from "@searchsync/search";
 import { Canary, createSources, refresh } from "./index.ts";
@@ -31,19 +31,11 @@ new Gauge({
   },
 });
 
-// Connects when first needed: the monitor must start, and report, while Kafka is down.
-let reader: Promise<LagReader> | undefined;
 const sources = createSources({
   pool,
   search,
   connectUrl: config.CONNECT_URL,
-  lag: () => {
-    reader ??= createLagReader(config.KAFKA_BROKERS, log).catch((error) => {
-      reader = undefined;
-      throw error;
-    });
-    return reader;
-  },
+  lag: createLagReader(config.KAFKA_BROKERS),
 });
 
 const server = serveMetrics(config.METRICS_PORT ?? 9100);

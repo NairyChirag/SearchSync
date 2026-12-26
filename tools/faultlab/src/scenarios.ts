@@ -227,6 +227,7 @@ export const scenarios: Scenario[] = [
     seconds: { quick: 20, full: 120 },
     async run(lab, seconds) {
       const probes: number[] = [];
+      const running: Promise<unknown>[] = [];
       await lab.withTraffic(RATE, async () => {
         for (const end = Date.now() + seconds * 1000; Date.now() < end; ) {
           const jobs = await lab.count("pipeline.fanout_job");
@@ -235,11 +236,16 @@ export const scenarios: Scenario[] = [
           const busy = async () =>
             (await lab.count("pipeline.fanout_job WHERE finished_at IS NULL")) > 0 ||
             (await lab.lag(indexerGroup(await lab.liveIndex()), [DIRTY_BULK])) > 0;
-          while (await busy()) probes.push(await lab.timeToSearch());
+          while (await busy()) {
+            // At the same time, because one takes about as long as a small fan-out.
+            running.push(lab.timeToSearch().then((ms) => probes.push(ms)));
+            await sleep(200);
+          }
         }
+        await Promise.all(running);
       });
       lab.note(`During the fan-out, live changes were searchable after ${describe(probes)}`);
-      if (probes.length < 5) throw new Error("Too few measurements");
+      if (probes.length < 20) throw new Error("Too few measurements");
       if (percentile(probes, 0.95) > 5_000) throw new Error("The target is a p95 below 5 s");
       await lab.expectConverged();
     },

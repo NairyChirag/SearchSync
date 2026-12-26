@@ -1,22 +1,12 @@
 import kafkaClient, { type KafkaJS } from "@confluentinc/kafka-javascript";
 import { DIRTY_BULK, DIRTY_LIVE } from "@searchsync/contracts";
+import { createLagReader, type PartitionProgress } from "@searchsync/kafka";
 import type { Log } from "./deps.ts";
 
 export const dirtyTopics = [DIRTY_LIVE, DIRTY_BULK] as const;
 
 /** topic -> partition -> offset, as stored in index_build.start_offsets. */
 export type Offsets = Record<string, Record<string, string>>;
-
-export interface PartitionProgress {
-  topic: string;
-  partition: string;
-  /** The oldest message that still exists. */
-  low: bigint;
-  /** The offset of the next message. */
-  high: bigint;
-  /** The next message for the group, or null if it has not committed anything. */
-  committed: bigint | null;
-}
 
 /** The dirty topics and the consumer groups that read them. */
 export interface DirtyTopics {
@@ -38,6 +28,7 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
   const kafka = new kafkaClient.KafkaJS.Kafka({
     kafkaJS: { brokers: brokers.split(","), logger: clientLogger(log) },
   });
+  const reader = createLagReader(brokers);
   const admin = kafka.admin();
   await admin.connect();
 
@@ -73,34 +64,7 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
       return offsets;
     },
 
-    async progress(group) {
-      const fetched = await admin.fetchOffsets({
-        groupId: group,
-        topics: [...dirtyTopics],
-        timeout: TIMEOUT_MS,
-      });
-      const committed = new Map<string, bigint>();
-      for (const { topic, partitions } of fetched) {
-        for (const { partition, offset, error } of partitions) {
-          if (error) throw new Error(`Cannot read the offsets of ${group}: ${error.message}`);
-          // A negative offset means that there is none.
-          if (BigInt(offset) >= 0n) committed.set(`${topic}/${partition}`, BigInt(offset));
-        }
-      }
-      const progress: PartitionProgress[] = [];
-      for (const topic of dirtyTopics) {
-        for (const { partition, low, high } of await watermarks(topic)) {
-          progress.push({
-            topic,
-            partition: String(partition),
-            low: BigInt(low),
-            high: BigInt(high),
-            committed: committed.get(`${topic}/${partition}`) ?? null,
-          });
-        }
-      }
-      return progress;
-    },
+    progress: (group) => reader.progress(group, dirtyTopics),
 
     async commit(group, offsets) {
       // Redpanda lets an outsider overwrite the offsets of a group that is in use.
@@ -135,7 +99,9 @@ export async function connectTopics(brokers: string, log: Log): Promise<DirtyTop
       }
     },
 
-    close: () => admin.disconnect(),
+    async close() {
+      await Promise.all([admin.disconnect(), reader.close()]);
+    },
   };
 }
 

@@ -29,7 +29,7 @@ export async function createDirtyPublisher(brokers: string, log: Log): Promise<D
   };
 }
 
-export function clientLogger(log: Log): KafkaJS.Logger {
+function clientLogger(log: Log): KafkaJS.Logger {
   const logger: KafkaJS.Logger = {
     debug: () => {},
     info: () => {},

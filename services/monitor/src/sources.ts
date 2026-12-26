@@ -39,7 +39,7 @@ export function createSources(deps: {
   pool: Pool;
   search: Client;
   connectUrl: string;
-  lag: () => Promise<LagReader>;
+  lag: LagReader;
 }): Record<string, Source> {
   const { pool, search } = deps;
   const activeIndexes = async (): Promise<string[]> => {
@@ -107,7 +107,6 @@ export function createSources(deps: {
     kafka: {
       gauges: [lag],
       async read() {
-        const reader = await deps.lag();
         const groups: [string, string[]][] = [
           [ROUTER_GROUP, tableNames.map(cdcTopic)],
           ...(await activeIndexes()).map((index): [string, string[]] => [
@@ -118,7 +117,7 @@ export function createSources(deps: {
         const read = await Promise.all(
           groups.map(async ([group, topics]) => ({
             group,
-            lags: await reader.read(group, topics),
+            lags: await deps.lag.read(group, topics),
           })),
         );
         lag.reset();

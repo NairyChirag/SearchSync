@@ -63,7 +63,7 @@ export class Lab {
     await admin.connect();
     const log = createLog("faultlab");
     const publisher = await createDirtyPublisher(config.KAFKA_BROKERS, log);
-    const lagReader = await createLagReader(config.KAFKA_BROKERS, log);
+    const lagReader = createLagReader(config.KAFKA_BROKERS);
     return new Lab(config, publisher, kafka, admin, lagReader);
   }
 

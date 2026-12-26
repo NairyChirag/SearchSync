@@ -1,9 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { indexerGroup } from "@searchsync/contracts";
+import type { PartitionProgress } from "@searchsync/kafka";
 import type { IndexBuild } from "./builds.ts";
 import type { ReindexDeps } from "./deps.ts";
 import { checkNothingMissed } from "./preflight.ts";
-import { lagOf, type PartitionProgress } from "./topics.ts";
+import { lagOf } from "./topics.ts";
 
 export interface CatchUpOptions {
   catchUpTimeoutMs?: number | undefined;
