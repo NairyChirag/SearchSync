@@ -70,6 +70,7 @@ npm run reindex -- switch --index=products_v2    # check the copy, then move sea
 npm run reindex -- rollback                      # and back
 npm run fault -- 3                               # break something; without a number, everything
 npm run bench                                    # freshness at 500 changes per second
+npm run bench:reads                              # what the pipeline costs Postgres
 ```
 
 `npm run compare` compares every document. The monitor's canary product changes every few seconds, so stop it first: `docker compose stop monitor`.
@@ -113,6 +114,21 @@ Measured on 27 December 2026 on one desktop: AMD Ryzen 5 5600, Windows 11, every
 
 Faults 1, 2, 3, 6, 7, 10, 11 and 14 ran at c9f718a, fault 5 at 6dd0d64, fault 8 at c28c701, the others at b712682.
 
+### What it costs Postgres
+
+The indexer reads every changed product again, so the pipeline puts extra load on the source database. `npm run bench:reads -- --seconds=30` aims for the same 500 changes/s without the pipeline, with it, and during a pass of the reconciler, and reached 435 to 500. It includes the time to catch up afterwards.
+
+| CPU time of Postgres for each change | No pipeline | With it | And the reconciler |
+| --- | --- | --- | --- |
+| Without renames, two runs | 0.61 and 0.60 ms | 0.89 and 0.86 ms | 0.99 and 0.99 ms |
+| With renames, one run | 0.74 ms | 2.97 ms | 2.91 ms |
+
+- Without renames, the pipeline adds about 45% to what the writes cost. For each change, Postgres reads 43 pages of 8 kB instead of 27, nearly all of them already in its memory. In total it used 0.3 to 0.4 of a CPU core.
+- With renames it needs four times the CPU of the writes alone, about 1.1 cores, because one rename means reading all of its products.
+- The reconciler reads at its own pace, whatever the number of changes.
+
+This includes Debezium reading the WAL. The first run was at commit 8d533da, the others at 24d5c43, with 2 million products and a 2 GB OpenSearch heap.
+
 ### What broke first
 
 With 70% of its requests refused, the indexer wrote about 150 products per second while 180 arrived, so a change could take longer than 2 minutes. Its two live requests were often both waiting for their next try while OpenSearch had room. Reading further ahead fixed it: in the same test, half of the changes were then searchable within 9 s and the slowest took 45 s. One request that is refused many times in a row could still hold up everything behind it, and a CI run measured 63 s. Shorter waits between tries brought the slowest change down to 25 s, measured with 20,000 products. [Decision 18](docs/DECISIONS.md) has the details.
@@ -128,6 +144,7 @@ With the default heap, 2 of 4,825 searches failed during the reindex. They took 
 ```sh
 npm test                    # unit tests
 npm run test:integration    # real Postgres, Redpanda and OpenSearch, in containers
+npm run test:alerts         # the alert rules, against made-up metrics
 ```
 
 One test applies random writes with duplicated, reordered, delayed and crashed work, and checks that the result always converges. CI runs all of this and the fault lab with short durations.

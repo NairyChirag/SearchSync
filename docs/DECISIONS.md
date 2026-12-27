@@ -23,7 +23,7 @@ Each entry: context, options, choice, consequence.
 
 **Choice.** Re-read.
 
-**Consequence.** Duplicates and reordering are harmless, and joins stay in SQL. It costs extra reads on Postgres, which we have to measure.
+**Consequence.** Duplicates and reordering are harmless, and joins stay in SQL. It costs extra reads on Postgres: without renames, about 45% more CPU time than the writes alone. The README has the measurements.
 
 ## 3. The router waits until a change is visible
 
@@ -177,3 +177,11 @@ Between tries a request waits at most 1 s, not 5 s. The next batch waits for the
 **Choice.** Each seller is equally likely, with 100 products on average. Renames of the largest category have their own scenario, fault 9.
 
 **Consequence.** The lab does not claim that the pipeline keeps up with constant very large renames. It does not: the changes wait in `dirty.bulk` and arrive late, but none is lost.
+
+## 20. The parts that check are checked too
+
+**Context.** A review of the monitoring found failures that nobody would have seen. The canary changes one product, so it says nothing about large renames: with the fan-out worker stopped, search still looked fresh. A stopped reconciler looked the same as one that finds nothing. When Postgres hung instead of failing, the monitor waited for ever and kept showing the last good values.
+
+**Choice.** Two alerts, `FanoutStuck` and `ReconcilerStuck`. The reconciler records when it finished checking each index. The monitor gives up on Postgres after 10 seconds, and then removes its values.
+
+**Consequence.** The alert rules have their own tests, which also check the text that a person reads: one alert always said that Postgres kept "0B" of WAL.
