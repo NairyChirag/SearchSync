@@ -74,6 +74,49 @@ npm run bench                                    # freshness at 500 changes per 
 
 `npm run compare` compares every document. The monitor's canary product changes every few seconds, so stop it first: `docker compose stop monitor`.
 
+## Results
+
+Measured on 27 December 2026 on one desktop: AMD Ryzen 5 5600, Windows 11, everything in Docker on WSL2 with 7.7 GB of memory. One node each of Postgres 18.7, Redpanda 26.3.2, Debezium 3.8.0 and OpenSearch 3.10.1. The dataset has 2 million products, 20,000 sellers and 2,000 categories (`SEED_SCALE=full`).
+
+| Measure | Target | Result | Command, at commit |
+| --- | --- | --- | --- |
+| Time until a change is searchable, 453 changes/s | p95 under 3 s | **missed**: p50 2.1 s, p95 3.7 s, p99 4.6 s | `npm run bench`, b712682 |
+| The same while the largest category (197,000 products) is renamed again and again, 50 changes/s | p95 under 5 s | p50 1.9 s, p95 3.3 s, p99 3.8 s | `npm run fault -- 9 --full`, b712682 |
+| Reindex under load, 500 changes/s | 0 failed searches, and it finishes | **missed**: the new index was built in 215 s (9,300 products/s), but the changes that came in meanwhile were still piling up 7 minutes later, so I stopped it | `npm run bench -- --reindex`, b712682 |
+| Differences after a fault, over all 2 million products | 0 | 0 | see below |
+| Copying 2 million products into a new index, no other writes | | 82 s, 24,000 products/s | `docker compose up`, c9f718a |
+
+In the first row, 1 in 100 changes renames a category and 2 in 100 rename a seller, so the 453 changes caused about 8,000 document writes per second. The benchmark asked for 500 changes per second and got 453, because it shares the machine with everything else.
+
+### Faults
+
+`npm run fault -- --full`. Every run ends by comparing all products with Postgres. Random writes continue during the faults, except in 11 and 13.
+
+| | Fault | Length | Differences after recovery |
+| --- | --- | --- | --- |
+| 1 | Indexer killed again and again | 2 min | 0 |
+| 2 | Indexer frozen, replaced, then resumed | 2 min | 0 |
+| 3 | OpenSearch down | 10 min | 0 |
+| 4 | OpenSearch slow, and refusing 70% of requests | 5 min | 0 |
+| 5 | One of three OpenSearch nodes lost | | not run yet |
+| 6 | Debezium down | 10 min | 0, caught up and compared in 6.5 min |
+| 7 | Replication slot lost | | 0, after the steps in the runbook |
+| 8 | 420,000 old messages sent again in random order | 1 min | 0 |
+| 9 | Largest category renamed under load | 2 min | 0 |
+| 10 | Document that breaks the mapping | | 1 until it was fixed, then 0 |
+| 11 | Delete, then a very late old write | 3 min | 0 |
+| 12 | Reindex under load, killed in the middle | | 0 |
+| 13 | 40 documents changed or deleted directly in OpenSearch | | 0, all 40 found |
+| 14 | Redpanda killed under load | 1 min | 0 |
+
+Faults 1, 2, 3, 6, 7, 10, 11 and 14 ran at c9f718a, fault 8 at c28c701, the others at b712682.
+
+### What broke first
+
+With 70% of its requests refused, the indexer wrote about 150 products per second while 180 arrived, so a change could take longer than 2 minutes. Its two live requests were often both waiting for their next try while OpenSearch had room. Reading further ahead fixed it: in the same test, half of the changes are now searchable within 9 s and the slowest took 45 s. [Decision 18](docs/DECISIONS.md) has the details.
+
+The next limit is OpenSearch itself. While two indexes are kept up to date, it uses more than 4 of the 6 cores, and the renames in the benchmark ask for more document writes than that. Live changes still go first, and the large renames wait.
+
 ## Tests
 
 ```sh

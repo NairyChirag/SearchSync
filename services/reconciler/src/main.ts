@@ -40,6 +40,7 @@ await producer.connect();
 
 try {
   while (!signal.aborted) {
+    let waitMs = intervalMs;
     try {
       await reconcile({
         pool,
@@ -61,11 +62,13 @@ try {
     } catch (error) {
       if (signal.aborted) break;
       // Usually an outage somewhere. The next pass checks everything again.
+      // For example because the index was replaced in the middle of the pass.
+      waitMs = Math.min(intervalMs, 60_000);
       log("error", "Could not finish this pass", { error: errorText(error) });
       if (values.once) process.exitCode = 1;
     }
     if (values.once) break;
-    await sleep(intervalMs, undefined, { signal }).catch(() => {});
+    await sleep(waitMs, undefined, { signal }).catch(() => {});
   }
 } finally {
   await producer.disconnect();

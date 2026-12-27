@@ -86,6 +86,10 @@ repaired: check [DocumentsParked](#documentsparked) and the indexer.
 OpenSearch answers with 429. The indexer has already halved its requests, and live changes go first.
 If it lasts, look for an expensive search or a reindex, and lower `--max-rate` of the reindex.
 
+Look at `npm run reindex -- status` as well. Every index that is not retired gets
+every change, so an old index that you keep for a rollback costs as much writing as the live one.
+Once you no longer need it, remove it with `npm run reindex -- retire --index=<name>`.
+
 ## IndexerDown
 
 `docker compose up -d indexer`, then read why it stopped. It stops by itself if an index it should

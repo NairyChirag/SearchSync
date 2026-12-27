@@ -48,6 +48,10 @@ Sizes are averages over the 20,000 products of the `small` dataset. The load is 
 | Dirty message | 208 bytes |
 | Full dataset in Postgres | 1.6 GB, with 2,000,000 products and 3,180,217 category links |
 | Loading the full dataset | 133 s |
+| Copying it into a new index | 82 s, or 24,000 products per second, with no other writes |
+| Index of the full dataset | 2.3 GB, a third of it documents that were replaced and not yet merged away |
+| Comparing every document with Postgres | 50 s |
+| One pass of the reconciler, which is slow on purpose | about 17 minutes |
 
 The change event size combines a real Debezium envelope with generated product rows.
 
@@ -66,10 +70,6 @@ This is before compression, and only if the load runs all day. Benchmark runs ar
 | --- | --- |
 | All documents as JSON, before indexing | 1.5 GB per index, and double that during a reindex |
 | Renaming the largest category | 200,000 dirty messages, 42 MB |
-
-### Still a guess
-
-At an assumed 5,000 documents per second, a full backfill takes about 7 minutes. This will be replaced by a measurement, together with the index size and the extra read load on Postgres.
 
 ## Protecting Postgres
 

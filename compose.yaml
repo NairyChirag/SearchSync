@@ -176,6 +176,8 @@ services:
       METRICS_PORT: 9100
       # The fault lab puts its proxy in between.
       OPENSEARCH_URL: ${INDEXER_OPENSEARCH_URL:-http://opensearch:9200}
+    # Holds up to 6,000 products for each index, and there are two during a reindex.
+    mem_limit: 512m
     command: node services/indexer/src/main.ts
 
   reconciler:
