@@ -82,11 +82,12 @@ Measured on 27 December 2026 on one desktop: AMD Ryzen 5 5600, Windows 11, every
 | --- | --- | --- | --- |
 | Time until a change is searchable, 453 changes/s | p95 under 3 s | **missed**: p50 2.1 s, p95 3.7 s, p99 4.6 s | `npm run bench`, b712682 |
 | The same while the largest category (197,000 products) is renamed again and again, 50 changes/s | p95 under 5 s | p50 1.9 s, p95 3.3 s, p99 3.8 s | `npm run fault -- 9 --full`, b712682 |
-| Reindex under load, 500 changes/s | 0 failed searches, and it finishes | **missed**: the new index was built in 215 s (9,300 products/s), but the changes that came in meanwhile were still piling up 7 minutes later, so I stopped it | `npm run bench -- --reindex`, b712682 |
+| Reindex and switch, 90 changes/s | 0 failed searches | **missed**: 2 of 4,825 failed. Copied 14,700 products/s, switched after 3 min, freshness p95 3.1 s | `npm run bench -- --rate=100 --reindex`, adb6cae |
+| Reindex under load, 500 changes/s | it finishes | **missed**: the new index was built in 215 s (9,300 products/s), but the changes that came in meanwhile were still piling up 7 minutes later, so I stopped it | `npm run bench -- --reindex`, b712682 |
 | Differences after a fault, over all 2 million products | 0 | 0 | see below |
 | Copying 2 million products into a new index, no other writes | | 82 s, 24,000 products/s | `docker compose up`, c9f718a |
 
-In the first row, 1 in 100 changes renames a category and 2 in 100 rename a seller, so the 453 changes caused about 8,000 document writes per second. The benchmark asked for 500 changes per second and got 453, because it shares the machine with everything else.
+In the first row, 1 in 100 changes renames a category and 2 in 100 rename a seller, so the 453 changes caused about 8,000 document writes per second. The benchmark aimed for 500 changes per second and reached 453.
 
 ### Faults
 
@@ -116,6 +117,8 @@ Faults 1, 2, 3, 6, 7, 10, 11 and 14 ran at c9f718a, fault 8 at c28c701, the othe
 With 70% of its requests refused, the indexer wrote about 150 products per second while 180 arrived, so a change could take longer than 2 minutes. Its two live requests were often both waiting for their next try while OpenSearch had room. Reading further ahead fixed it: in the same test, half of the changes are now searchable within 9 s and the slowest took 45 s. [Decision 18](docs/DECISIONS.md) has the details.
 
 The next limit is OpenSearch itself. While two indexes are kept up to date, it uses more than 4 of the 6 cores, and the renames in the benchmark ask for more document writes than that. Live changes still go first, and the large renames wait.
+
+The 2 failed searches took longer than the search API's limit of 1 s. Both happened while OpenSearch paused for more than a second to free memory, during the copy and not at the switch. It has a small heap here. More memory or a lower `--max-rate` should help, but neither has been measured yet.
 
 ## Tests
 
