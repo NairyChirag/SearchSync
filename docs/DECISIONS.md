@@ -159,3 +159,19 @@ Each entry: context, options, choice, consequence.
 **Choice.** A small HTTP proxy in the fault lab that delays requests and refuses a share of them. Everything else is broken for real, by stopping, freezing or killing containers.
 
 **Consequence.** No extra service to run, and the proxy also counts how many requests were in progress at once.
+
+## 18. Places are taken for each request, and requests carry up to 500 documents
+
+**Context.** The full-scale fault lab refused 70% of the requests for 5 minutes. Changes became searchable later and later, until one took more than 120 s: about 180 live changes per second arrived and only about 150 were written. A batch kept its place while it waited before a retry, requests carried only 250 documents, and with two live requests at a time, both were often waiting while a place stayed empty.
+
+**Choice.** A place is taken for one read or one request, and given back during waits. Requests carry up to 500 documents. The live lane takes up to 4,000 messages at once, so that there is always a request to send.
+
+**Consequence.** While live changes have a backlog under overload, bulk work gets almost nothing through.
+
+## 19. The fault lab's writes rename sellers at random, not the seller of a random product
+
+**Context.** Large sellers have many products, so choosing a random product nearly always chose a large seller: on average, each rename rewrote 4,557 of the 2 million products. Two such renames per second are more than one machine can index, and more than any shop makes. The backlog then grew for as long as the writes continued.
+
+**Choice.** Each seller is equally likely, with 100 products on average. Renames of the largest category have their own scenario, fault 9.
+
+**Consequence.** The lab does not claim that the pipeline keeps up with constant very large renames. It does not: the changes wait in `dirty.bulk` and arrive late, but none is lost.

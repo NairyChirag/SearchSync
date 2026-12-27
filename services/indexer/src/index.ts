@@ -35,8 +35,10 @@ export interface IndexerOptions {
  */
 const CHUNK_SIZE = 500;
 
+// The live lane reads far ahead. Under overload most of its requests are waiting for their next
+// try, and there must be others to send meanwhile, or changes arrive faster than they leave.
 const lanes: Record<Lane, { topic: string; maxMessages: number }> = {
-  live: { topic: DIRTY_LIVE, maxMessages: 1_000 },
+  live: { topic: DIRTY_LIVE, maxMessages: 4_000 },
   bulk: { topic: DIRTY_BULK, maxMessages: 2_000 },
 };
 

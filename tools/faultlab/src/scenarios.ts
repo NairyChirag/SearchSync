@@ -25,22 +25,20 @@ const restartsOf = async (lab: Lab, service: string): Promise<string> =>
 const nextIndex = async (lab: Lab): Promise<string> =>
   `products_v${(await lab.count("pipeline.index_build")) + 1}`;
 
-/** With everything below it, and so with the most documents to rewrite. */
-async function renameLargestCategory(lab: Lab): Promise<void> {
-  const { rows } = await lab.pool.query<{ name: string; products: string }>(
-    `WITH RECURSIVE tree AS (
-       SELECT id AS root, id FROM category WHERE parent_id IS NULL
-       UNION ALL
-       SELECT tree.root, c.id FROM category c JOIN tree ON c.parent_id = tree.id
-     ), largest AS (
-       SELECT root, count(DISTINCT product_id) AS products
-       FROM tree JOIN product_category pc ON pc.category_id = tree.id
-       GROUP BY root ORDER BY products DESC LIMIT 1
+/** Documents hold only the categories a product is directly in, so subcategories do not count. */
+async function renameLargestCategory(lab: Lab): Promise<string> {
+  const { rows } = await lab.pool.query<{ id: string; products: string }>(
+    `WITH largest AS (
+       SELECT category_id, count(*) AS products FROM product_category
+       GROUP BY category_id ORDER BY products DESC LIMIT 1
      )
      UPDATE category SET name = 'Renamed ' || extract(epoch FROM clock_timestamp())
-     FROM largest WHERE category.id = largest.root RETURNING name, products`,
+     FROM largest WHERE category.id = largest.category_id RETURNING id, products`,
   );
-  lab.note(`Renamed a category with ${rows[0]?.products} products`);
+  const [renamed] = rows;
+  if (!renamed) throw new Error("There is no category to rename");
+  lab.note(`Renamed a category with ${renamed.products} products`);
+  return renamed.id;
 }
 
 export const scenarios: Scenario[] = [
@@ -280,9 +278,14 @@ export const scenarios: Scenario[] = [
       };
       const rename = async () => {
         for (const end = Date.now() + seconds * 1000; Date.now() < end; ) {
-          const jobs = await lab.count("pipeline.fanout_job");
-          await renameLargestCategory(lab);
-          while ((await lab.count("pipeline.fanout_job")) === jobs) await sleep(50);
+          const { rows } = await lab.pool.query<{ id: string }>(
+            "SELECT coalesce(max(id), 0) AS id FROM pipeline.fanout_job",
+          );
+          const newest = rows[0]?.id;
+          const category = await renameLargestCategory(lab);
+          // The random writes add jobs too, so wait for this one.
+          const itsJob = `pipeline.fanout_job WHERE scope = 'category' AND scope_id = $1 AND id > $2`;
+          while ((await lab.count(itsJob, [category, newest])) === 0) await sleep(50);
           const index = indexerGroup(await lab.liveIndex());
           while (
             (await lab.count("pipeline.fanout_job WHERE finished_at IS NULL")) > 0 ||
