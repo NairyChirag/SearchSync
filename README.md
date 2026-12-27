@@ -80,18 +80,19 @@ Measured on 27 December 2026 on one desktop: AMD Ryzen 5 5600, Windows 11, every
 
 | Measure | Target | Result | Command, at commit |
 | --- | --- | --- | --- |
-| Time until a change is searchable, 453 changes/s | p95 under 3 s | **missed**: p50 2.1 s, p95 3.7 s, p99 4.6 s | `npm run bench`, b712682 |
+| Time until a change is searchable, 485 changes/s | p95 under 3 s | p50 0.9 s, p95 1.5 s, p99 1.8 s | `npm run bench -- --no-renames`, c848e26 |
+| The same with renames mixed in, 429 to 442 changes/s, two runs | p95 under 3 s | **missed**: p50 1.7 s, p95 3.1 and 3.6 s, p99 4.4 and 4.7 s | `npm run bench`, c848e26 and 83f48b8 |
 | The same while the largest category (197,000 products) is renamed again and again, 50 changes/s | p95 under 5 s | p50 1.9 s, p95 3.3 s, p99 3.8 s | `npm run fault -- 9 --full`, b712682 |
-| Reindex and switch, 90 changes/s | 0 failed searches | **missed**: 2 of 4,825 failed. Copied 14,700 products/s, switched after 3 min, freshness p95 3.1 s | `npm run bench -- --rate=100 --reindex`, adb6cae |
+| Reindex and switch, 92 changes/s | 0 failed searches | 0 of 5,299 failed. Copied 16,400 products/s, switched after 194 s, freshness p95 2.9 s | `npm run bench -- --rate=100 --reindex`, 6dd0d64 |
 | Reindex under load, 500 changes/s | it finishes | **missed**: the new index was built in 215 s (9,300 products/s), but the changes that came in meanwhile were still piling up 7 minutes later, so I stopped it | `npm run bench -- --reindex`, b712682 |
 | Differences after a fault, over all 2 million products | 0 | 0 | see below |
 | Copying 2 million products into a new index, no other writes | | 82 s, 24,000 products/s | `docker compose up`, c9f718a |
 
-In the first row, 1 in 100 changes renames a category and 2 in 100 rename a seller, so the 453 changes caused about 8,000 document writes per second. The benchmark aimed for 500 changes per second and reached 453.
+`npm run bench` ran with `OPENSEARCH_HEAP=2g OPENSEARCH_MEMORY=3g`, except for the unfinished reindex. That one and everything else had the default heap of 1 GB. With renames, 1 in 100 changes renames a category and 2 in 100 rename a seller, which causes about 8,000 document writes per second.
 
 ### Faults
 
-`npm run fault -- --full`. Every run ends by comparing all products with Postgres. Random writes continue during the faults, except in 11 and 13.
+`npm run fault -- --full`. Every run ends by comparing all products with Postgres. All of them used the full dataset except fault 5, because three OpenSearch nodes and 2 million products do not fit in this memory. Random writes continue during the faults, except in 11 and 13.
 
 | | Fault | Length | Differences after recovery |
 | --- | --- | --- | --- |
@@ -99,7 +100,7 @@ In the first row, 1 in 100 changes renames a category and 2 in 100 rename a sell
 | 2 | Indexer frozen, replaced, then resumed | 2 min | 0 |
 | 3 | OpenSearch down | 10 min | 0 |
 | 4 | OpenSearch slow, and refusing 70% of requests | 5 min | 0 |
-| 5 | One of three OpenSearch nodes lost | | not run yet |
+| 5 | One of three OpenSearch nodes killed, with 20,000 products | 5 min | 0. 1 of 11,724 searches failed, 149 ms after the kill |
 | 6 | Debezium down | 10 min | 0, caught up and compared in 6.5 min |
 | 7 | Replication slot lost | | 0, after the steps in the runbook |
 | 8 | 420,000 old messages sent again in random order | 1 min | 0 |
@@ -110,15 +111,17 @@ In the first row, 1 in 100 changes renames a category and 2 in 100 rename a sell
 | 13 | 40 documents changed or deleted directly in OpenSearch | | 0, all 40 found |
 | 14 | Redpanda killed under load | 1 min | 0 |
 
-Faults 1, 2, 3, 6, 7, 10, 11 and 14 ran at c9f718a, fault 8 at c28c701, the others at b712682.
+Faults 1, 2, 3, 6, 7, 10, 11 and 14 ran at c9f718a, fault 5 at 6dd0d64, fault 8 at c28c701, the others at b712682.
 
 ### What broke first
 
-With 70% of its requests refused, the indexer wrote about 150 products per second while 180 arrived, so a change could take longer than 2 minutes. Its two live requests were often both waiting for their next try while OpenSearch had room. Reading further ahead fixed it: in the same test, half of the changes are now searchable within 9 s and the slowest took 45 s. [Decision 18](docs/DECISIONS.md) has the details.
+With 70% of its requests refused, the indexer wrote about 150 products per second while 180 arrived, so a change could take longer than 2 minutes. Its two live requests were often both waiting for their next try while OpenSearch had room. Reading further ahead fixed it: in the same test, half of the changes were then searchable within 9 s and the slowest took 45 s. One request that is refused many times in a row could still hold up everything behind it, and a CI run measured 63 s. Shorter waits between tries brought the slowest change down to 25 s, measured with 20,000 products. [Decision 18](docs/DECISIONS.md) has the details.
 
 The next limit is OpenSearch itself. While two indexes are kept up to date, it uses more than 4 of the 6 cores, and the renames in the benchmark ask for more document writes than that. Live changes still go first, and the large renames wait.
 
-The 2 failed searches took longer than the search API's limit of 1 s. Both happened while OpenSearch paused for more than a second to free memory, during the copy and not at the switch. It has a small heap here. More memory or a lower `--max-rate` should help, but neither has been measured yet.
+The renames are also what keeps the delay above its target: without them the p95 is 1.5 s, with them over 3 s.
+
+With the default heap, 2 of 4,825 searches failed during the reindex. They took longer than the search API's limit of 1 s, because OpenSearch paused to free memory. With twice the heap none failed. In one of the two benchmarks with renames, 1 of 1,473 searches did.
 
 ## Tests
 
