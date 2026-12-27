@@ -31,6 +31,7 @@ for (const { id, name, seconds, run } of chosen) {
   let result = "passed";
   try {
     await lab.compose("up", "-d", "--wait");
+    await lab.removeOtherIndexes();
     await lab.expectConverged();
     lab.note("Healthy before the fault");
     await run(lab, values.full ? seconds.full : seconds.quick);

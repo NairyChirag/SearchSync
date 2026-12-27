@@ -5,9 +5,15 @@ const pick = <T>(items: readonly T[]): T => items[Math.floor(Math.random() * ite
 const word = () => pick(["amber", "birch", "copper", "dune", "ember", "fjord", "grove", "harbor"]);
 
 const anyProduct = "(SELECT id FROM product WHERE id >= $1 ORDER BY id LIMIT 1)";
+const anySeller = "(SELECT id FROM seller ORDER BY random() LIMIT 1)";
 const anyCategory = "(SELECT id FROM category ORDER BY random() LIMIT 1)";
 
-/** Every kind of change that affects a document. $1 is a random product id. */
+export async function randomProductId(pool: Pool): Promise<number> {
+  const { rows } = await pool.query<{ max: string }>("SELECT max(id) AS max FROM product");
+  return Math.ceil(Math.random() * Number(rows[0]?.max ?? 1));
+}
+
+/** Every kind of change that affects a document. $1 is a random product id, except in renames. */
 const changes: [weight: number, sql: string, values: () => unknown[]][] = [
   [
     50,
@@ -41,7 +47,9 @@ const changes: [weight: number, sql: string, values: () => unknown[]][] = [
   [8, `DELETE FROM product WHERE id = ${anyProduct}`, () => []],
   [
     2,
-    `UPDATE seller SET name = $2 WHERE id = (SELECT seller_id FROM product WHERE id = ${anyProduct})`,
+    // Not the seller of a random product: that is mostly one of the few very large ones, and
+    // each rename would rewrite thousands of products. Fault 9 is about large renames.
+    `UPDATE seller SET name = $1 WHERE id = ${anySeller}`,
     () => [`${word()} traders ${Date.now()}`],
   ],
   [
@@ -91,9 +99,9 @@ export class Traffic {
         roll -= weight;
         return roll < 0;
       }) ?? pick(changes);
-    const parameters = sql.startsWith("UPDATE category")
+    const parameters = /^UPDATE (seller|category)/.test(sql)
       ? values()
-      : [await this.#randomProductId(), ...values()];
+      : [await randomProductId(this.#pool), ...values()];
     try {
       await this.#pool.query(sql, parameters);
       this.committed++;
@@ -102,10 +110,5 @@ export class Traffic {
       const { code } = error as { code?: string };
       if (code !== "40P01" && code !== "23503" && code !== "23502") throw error;
     }
-  }
-
-  async #randomProductId(): Promise<number> {
-    const { rows } = await this.#pool.query<{ max: string }>("SELECT max(id) AS max FROM product");
-    return Math.ceil(Math.random() * Number(rows[0]?.max ?? 1));
   }
 }

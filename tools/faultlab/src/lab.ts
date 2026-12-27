@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import kafkaClient, { type KafkaJS } from "@confluentinc/kafka-javascript";
+import kafkaClient from "@confluentinc/kafka-javascript";
 import type { Client } from "@opensearch-project/opensearch";
 import { compare } from "@searchsync/compare";
 import {
@@ -25,7 +25,7 @@ import {
 } from "@searchsync/kafka";
 import { createSearchClient } from "@searchsync/search";
 import type { Pool } from "pg";
-import { Traffic } from "./traffic.ts";
+import { randomProductId, Traffic } from "./traffic.ts";
 
 const run = promisify(execFile);
 const repositoryRoot = new URL("../../../", import.meta.url);
@@ -34,37 +34,24 @@ const repositoryRoot = new URL("../../../", import.meta.url);
 export class Lab {
   readonly pool: Pool;
   readonly search: Client;
-  readonly #kafka: KafkaJS.Kafka;
-  readonly #admin: KafkaJS.Admin;
+  readonly #config: Config;
   readonly publisher: DirtyPublisher;
   readonly #lagReader: LagReader;
   readonly #startedAt = Date.now();
 
-  private constructor(
-    config: Config,
-    publisher: DirtyPublisher,
-    kafka: KafkaJS.Kafka,
-    admin: KafkaJS.Admin,
-    lagReader: LagReader,
-  ) {
+  private constructor(config: Config, publisher: DirtyPublisher, lagReader: LagReader) {
     this.pool = createPool(config.DATABASE_URL);
     this.search = createSearchClient(config.OPENSEARCH_URL);
     this.publisher = publisher;
-    this.#kafka = kafka;
-    this.#admin = admin;
+    this.#config = config;
     this.#lagReader = lagReader;
   }
 
   static async connect(config: Config): Promise<Lab> {
-    const kafka = new kafkaClient.KafkaJS.Kafka({
-      kafkaJS: { brokers: [config.KAFKA_BROKERS], logLevel: kafkaClient.KafkaJS.logLevel.NOTHING },
-    });
-    const admin = kafka.admin();
-    await admin.connect();
     const log = createLog("faultlab");
     const publisher = await createDirtyPublisher(config.KAFKA_BROKERS, log);
     const lagReader = createLagReader(config.KAFKA_BROKERS);
-    return new Lab(config, publisher, kafka, admin, lagReader);
+    return new Lab(config, publisher, lagReader);
   }
 
   async close(): Promise<void> {
@@ -72,7 +59,6 @@ export class Lab {
       this.pool.end(),
       this.search.close(),
       this.publisher.close(),
-      this.#admin.disconnect(),
       this.#lagReader.close(),
     ]);
   }
@@ -107,6 +93,11 @@ export class Lab {
       maxBuffer: 64 * 1024 * 1024,
       killSignal: "SIGKILL",
       ...(signal && { signal }),
+    }).catch((error: { stdout?: string; stderr?: string }) => {
+      const lines = `${error.stdout ?? ""}\n${error.stderr ?? ""}`.trim().split("\n");
+      throw new Error(`${script} ${args.join(" ")} failed: ${lines.slice(-3).join("\n")}`, {
+        cause: error,
+      });
     });
     return stdout;
   }
@@ -178,12 +169,14 @@ export class Lab {
     const startedAt = Date.now();
     const title = `Probe ${startedAt}`;
     const { rows } = await this.pool.query<{ id: string }>(
-      "UPDATE product SET title = $1 WHERE id = (SELECT id FROM product ORDER BY random() LIMIT 1) RETURNING id",
-      [title],
+      `UPDATE product SET title = $1 WHERE id =
+         (SELECT id FROM product WHERE id >= $2 ORDER BY id LIMIT 1) RETURNING id`,
+      [title, await randomProductId(this.pool)],
     );
-    const id = rows[0]?.id as string;
+    const id = rows[0]?.id;
+    if (!id) return this.timeToSearch(timeoutMs);
     const filter = [{ term: { product_id: id } }];
-    while (Date.now() - startedAt < timeoutMs) {
+    for (let tries = 1; Date.now() - startedAt < timeoutMs; tries++) {
       const { body } = await this.search.search({
         index: SEARCH_ALIAS,
         body: { size: 1, _source: ["title"], query: { bool: { filter } } },
@@ -191,7 +184,13 @@ export class Lab {
       if ((body.hits.hits[0]?._source as { title?: string } | undefined)?.title === title) {
         return Date.now() - startedAt;
       }
-      await sleep(50);
+      // The random writes may change or delete this product first. Then nobody will ever find our
+      // title, and the measurement says nothing.
+      if (tries % 10 === 0) {
+        const mine = await this.count("product WHERE id = $1 AND title = $2", [id, title]);
+        if (mine === 0) return this.timeToSearch(timeoutMs);
+      }
+      await sleep(100);
     }
     throw new Error(`A change was not searchable after ${timeoutMs / 1000} s`);
   }
@@ -236,25 +235,60 @@ export class Lab {
     }
   }
 
-  /** Reads all messages of a topic that exist now. */
-  async readAll(topic: string): Promise<{ key: string; value: string }[]> {
-    const ends = await this.#admin.fetchTopicOffsets(topic);
-    const expected = ends.reduce((sum, { high, low }) => sum + Number(high) - Number(low), 0);
-    const messages: { key: string; value: string }[] = [];
-    if (expected === 0) return messages;
-    const consumer = this.#kafka.consumer({
-      kafkaJS: { groupId: `faultlab-${Date.now()}`, fromBeginning: true, autoCommit: false },
-    });
-    await consumer.connect();
-    await consumer.subscribe({ topic });
-    await consumer.run({
-      eachMessage: async ({ message }) => {
-        messages.push({ key: String(message.key), value: String(message.value) });
+  /** Reads the newest messages of a topic, about `atMost` in all. */
+  async readNewest(topic: string, atMost: number): Promise<string[]> {
+    const partitions = await this.#lagReader.progress("faultlab", [topic]);
+    const share = BigInt(Math.ceil(atMost / partitions.length));
+    const from = partitions.map(({ partition, low, high }) => ({
+      topic,
+      partition: Number(partition),
+      offset: Number(high - low > share ? high - share : low),
+    }));
+    const expected = partitions.reduce(
+      (sum, p, i) => sum + Number(p.high) - (from[i]?.offset ?? 0),
+      0,
+    );
+    const consumer = new kafkaClient.KafkaConsumer(
+      {
+        "bootstrap.servers": this.#config.KAFKA_BROKERS,
+        "group.id": "faultlab",
+        "enable.auto.commit": false,
       },
-    });
-    const deadline = Date.now() + 60_000;
-    while (messages.length < expected && Date.now() < deadline) await sleep(100);
-    await consumer.disconnect();
-    return messages;
+      {},
+    );
+    consumer.on("event.error", () => {});
+    await new Promise<void>((resolve, reject) =>
+      consumer.connect({ timeout: 10_000 }, (error) => (error ? reject(error) : resolve())),
+    );
+    try {
+      consumer.assign(from);
+      const values: string[] = [];
+      const deadline = Date.now() + 60_000;
+      while (values.length < expected) {
+        if (Date.now() > deadline) throw new Error(`Read ${values.length} of ${expected} messages`);
+        const messages = await new Promise<{ value: Buffer | null }[]>((resolve, reject) =>
+          consumer.consume(10_000, (error, found) => (error ? reject(error) : resolve(found))),
+        );
+        values.push(...messages.map(({ value }) => String(value)));
+      }
+      return values;
+    } finally {
+      await new Promise<void>((resolve) => consumer.disconnect(() => resolve()));
+    }
+  }
+
+  /**
+   * Removes every index except the live one. Each index costs as much writing as the live one, so
+   * those that earlier scenarios left behind would slow this one down.
+   */
+  async removeOtherIndexes(): Promise<void> {
+    const { rows } = await this.pool.query<{ index_name: string; state: string }>(
+      "SELECT index_name, state FROM pipeline.index_build WHERE state NOT IN ('live', 'retired')",
+    );
+    for (const { index_name: index, state } of rows) {
+      const args = state === "standby" ? ["retire", "--force"] : ["abandon"];
+      await this.tool("services/reindexer/src/cli.ts", [...args, `--index=${index}`]);
+      this.note(`Removed ${index}, which was ${state}`);
+    }
   }
 }

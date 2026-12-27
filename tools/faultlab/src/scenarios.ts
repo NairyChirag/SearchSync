@@ -248,11 +248,14 @@ export const scenarios: Scenario[] = [
     async run(lab, seconds) {
       await lab.withTraffic(RATE, async () => {
         await sleep(seconds * 1000);
-        const messages = [...(await lab.readAll(DIRTY_LIVE)), ...(await lab.readAll(DIRTY_BULK))];
+        const messages = [
+          ...(await lab.readNewest(DIRTY_LIVE, 100_000)),
+          ...(await lab.readNewest(DIRTY_BULK, 100_000)),
+        ];
         const again = [...messages, ...messages]
           .map((message) => ({ message, order: Math.random() }))
           .sort((a, b) => a.order - b.order)
-          .map(({ message }) => dirtyMessage.parse(JSON.parse(message.value)));
+          .map(({ message }) => dirtyMessage.parse(JSON.parse(message)));
         lab.note(`Sending ${again.length} old messages again, in random order`);
         for (let i = 0; i < again.length; i += 1_000) {
           await lab.publisher.publish(DIRTY_LIVE, again.slice(i, i + 1_000));

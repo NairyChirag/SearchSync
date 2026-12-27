@@ -29,11 +29,15 @@ export interface IndexerOptions {
   concurrency?: LimiterOptions;
 }
 
-const CHUNK_SIZE = 250;
+/**
+ * Documents per request, about half a MB. An overloaded OpenSearch refuses requests, so the more each
+ * one carries, the more still gets through.
+ */
+const CHUNK_SIZE = 500;
 
 const lanes: Record<Lane, { topic: string; maxMessages: number }> = {
-  live: { topic: DIRTY_LIVE, maxMessages: 500 },
-  bulk: { topic: DIRTY_BULK, maxMessages: 1_000 },
+  live: { topic: DIRTY_LIVE, maxMessages: 1_000 },
+  bulk: { topic: DIRTY_BULK, maxMessages: 2_000 },
 };
 
 /**
@@ -48,18 +52,22 @@ export async function runIndexer(options: IndexerOptions): Promise<void> {
   const stop = new AbortController();
   const either = AbortSignal.any([signal, stop.signal]);
   concurrencyLimit.set({ index }, limiter.limit);
+  // A place is taken for each request, not for a whole batch: a batch that waits before trying
+  // again must not keep the others from working.
   const depsFor = (lane: Lane): BatchDeps => ({
-    prepareWrites: (productIds) => prepareWrites(pool, productIds),
+    prepareWrites: (productIds) => limiter.run(lane, () => prepareWrites(pool, productIds)),
     bulkWrite: async (writes) => {
       const labels = { index, lane };
-      bulkDocuments.observe(labels, writes.length);
-      const finished = bulkSeconds.startTimer(labels);
-      const outcomes = await bulkWrite(search, index, writes)
-        .catch((error) => {
-          failedTotal.inc(labels);
-          throw error;
-        })
-        .finally(finished);
+      const outcomes = await limiter.run(lane, () => {
+        bulkDocuments.observe(labels, writes.length);
+        const finished = bulkSeconds.startTimer(labels);
+        return bulkWrite(search, index, writes)
+          .catch((error) => {
+            failedTotal.inc(labels);
+            throw error;
+          })
+          .finally(finished);
+      });
       countOutcomes(labels, outcomes);
       if (outcomes.some((outcome) => outcome.kind === "retry" && outcome.throttled)) {
         throttledTotal.inc(labels);
@@ -91,9 +99,7 @@ export async function runIndexer(options: IndexerOptions): Promise<void> {
         const startedAt = Date.now();
         const productIds = [...new Set(messages.flatMap(readProductId))];
         const chunks = await Promise.allSettled(
-          split(productIds, CHUNK_SIZE).map((ids) =>
-            limiter.run(lane, () => indexProducts(ids, deps)),
-          ),
+          split(productIds, CHUNK_SIZE).map((ids) => indexProducts(ids, deps)),
         );
         const counts: BatchCounts = { written: 0, superseded: 0, parked: 0, retried: 0 };
         for (const chunk of chunks) {
