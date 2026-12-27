@@ -78,6 +78,8 @@ export const scenarios: Scenario[] = [
           const [first] = (await lab.compose("ps", "-q", "indexer")).trim().split("\n");
           await lab.docker("pause", first as string);
           await sleep(seconds * 1000);
+          // The second has taken over if changes arrive while the first is still frozen.
+          lab.note(`Searchable while frozen after ${await lab.timeToSearch()} ms`);
           await lab.docker("unpause", first as string);
           await sleep(3_000);
         });
@@ -366,7 +368,9 @@ export const scenarios: Scenario[] = [
         }
         crash.abort();
         await build.then(
-          () => lab.note("The build finished before it could be killed"),
+          () => {
+            throw new Error("The build finished before it could be killed");
+          },
           () => lab.note("Killed the build during its backfill"),
         );
         await sleep(seconds * 1000);

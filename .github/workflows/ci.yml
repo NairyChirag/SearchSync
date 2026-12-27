@@ -61,8 +61,14 @@ jobs:
       fail-fast: false
       matrix:
         faults: ["1 2 3", "4 6 8 9", "7 10 11", "12 13 14"]
+        compose: [compose.yaml]
+        include:
+          # Needs three OpenSearch nodes.
+          - faults: "5"
+            compose: compose.yaml:compose.cluster.yaml
     env:
       SEED_SCALE: small
+      COMPOSE_FILE: ${{ matrix.compose }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

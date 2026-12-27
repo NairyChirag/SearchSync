@@ -121,7 +121,8 @@ services:
       DISABLE_SECURITY_PLUGIN: "true"
       DISABLE_INSTALL_DEMO_CONFIG: "true"
       DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI: "true"
-      OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g
+      # Raise both together, for example OPENSEARCH_HEAP=2g OPENSEARCH_MEMORY=3g.
+      OPENSEARCH_JAVA_OPTS: -Xms${OPENSEARCH_HEAP:-1g} -Xmx${OPENSEARCH_HEAP:-1g}
       # A write must never create an index with a guessed mapping (spec 6.6).
       action.auto_create_index: "false"
       # The default limits are percentages. On a large, fairly full disk they would make indexes
@@ -129,7 +130,7 @@ services:
       cluster.routing.allocation.disk.watermark.low: 3gb
       cluster.routing.allocation.disk.watermark.high: 2gb
       cluster.routing.allocation.disk.watermark.flood_stage: 1gb
-    mem_limit: 2g
+    mem_limit: ${OPENSEARCH_MEMORY:-2g}
     ulimits:
       nofile: 65536
     ports: ["127.0.0.1:19200:9200"]
