@@ -59,6 +59,9 @@ export const connectorConfig: Record<string, string> = {
   // By default a TRUNCATE is skipped silently. The router has to see it, so that it can stop.
   "skipped.operations": "none",
 
+  // How long new changes may wait before they are picked up. The default is 500 ms.
+  "poll.interval.ms": "50",
+
   // Lets the slot move forward, and WAL be removed, while only other tables change.
   "heartbeat.interval.ms": "10000",
   "heartbeat.action.query": "UPDATE pipeline.heartbeat SET beat_at = now() WHERE id = 1",

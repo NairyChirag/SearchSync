@@ -19,6 +19,49 @@ export interface TestRedpanda {
 
 const { Kafka, logLevel } = kafkaClient.KafkaJS;
 
+/**
+ * Starts a broker, with up to 3 tries. On a busy machine it sometimes exits while it starts, which
+ * says nothing about the code under test. Its last words are printed, so the reason can be found.
+ */
+export async function startRedpandaContainer(): Promise<{
+  container: StartedTestContainer;
+  brokers: string;
+}> {
+  for (let attempt = 1; ; attempt++) {
+    // Clients connect to the address that the broker advertises, so the port must be known first.
+    const port = await freePort();
+    const brokers = `127.0.0.1:${port}`;
+    const output: string[] = [];
+    try {
+      const container = await new GenericContainer("redpandadata/redpanda:v26.3.2")
+        .withExposedPorts({ container: port, host: port })
+        .withCommand([
+          "redpanda",
+          "start",
+          "--mode=dev-container",
+          "--smp=1",
+          "--memory=512M",
+          `--kafka-addr=PLAINTEXT://0.0.0.0:${port}`,
+          `--advertise-kafka-addr=PLAINTEXT://${brokers}`,
+          "--set",
+          "redpanda.auto_create_topics_enabled=false",
+        ])
+        .withLogConsumer((stream) => {
+          stream.on("data", (line) => {
+            output.push(String(line));
+            if (output.length > 15) output.shift();
+          });
+        })
+        .withWaitStrategy(Wait.forLogMessage(/Successfully started Redpanda!/))
+        .start();
+      return { container, brokers };
+    } catch (error) {
+      console.error(`Redpanda did not start (try ${attempt}): ${error}\n${output.join("")}`);
+      if (attempt === 3) throw error;
+    }
+  }
+}
+
 /** One Redpanda container for the calling test file. */
 export function useRedpanda(): TestRedpanda {
   let reader: LagReader;
@@ -28,24 +71,7 @@ export function useRedpanda(): TestRedpanda {
   let producer: ReturnType<InstanceType<typeof Kafka>["producer"]>;
 
   beforeAll(async () => {
-    // Clients connect to the address that the broker advertises, so the port must be known first.
-    const port = await freePort();
-    brokers = `127.0.0.1:${port}`;
-    container = await new GenericContainer("redpandadata/redpanda:v26.3.2")
-      .withExposedPorts({ container: port, host: port })
-      .withCommand([
-        "redpanda",
-        "start",
-        "--mode=dev-container",
-        "--smp=1",
-        "--memory=512M",
-        `--kafka-addr=PLAINTEXT://0.0.0.0:${port}`,
-        `--advertise-kafka-addr=PLAINTEXT://${brokers}`,
-        "--set",
-        "redpanda.auto_create_topics_enabled=false",
-      ])
-      .withWaitStrategy(Wait.forLogMessage(/Successfully started Redpanda!/))
-      .start();
+    ({ container, brokers } = await startRedpandaContainer());
     const kafka = new Kafka({ kafkaJS: { brokers: [brokers], logLevel: logLevel.ERROR } });
     admin = kafka.admin();
     reader = createLagReader(brokers);
