@@ -239,7 +239,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "searchsync_connector_running or vector(0)",
+          "expr": "max(searchsync_connector_running) or vector(0)",
           "legendFormat": "running",
           "instant": true,
           "range": false
