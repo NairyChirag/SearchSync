@@ -25,7 +25,7 @@ import {
 } from "@searchsync/kafka";
 import { createSearchClient } from "@searchsync/search";
 import type { Pool } from "pg";
-import { randomProductId, Traffic } from "./traffic.ts";
+import { randomProductId, Traffic, type TrafficOptions } from "./traffic.ts";
 
 const run = promisify(execFile);
 const repositoryRoot = new URL("../../../", import.meta.url);
@@ -103,8 +103,12 @@ export class Lab {
   }
 
   /** Runs random writes while `during` runs, and returns how many transactions committed. */
-  async withTraffic(perSecond: number, during: () => Promise<void>): Promise<number> {
-    const traffic = new Traffic(this.pool, perSecond);
+  async withTraffic(
+    perSecond: number,
+    during: () => Promise<void>,
+    options?: TrafficOptions,
+  ): Promise<number> {
+    const traffic = new Traffic(this.pool, perSecond, options);
     traffic.start();
     try {
       await during();

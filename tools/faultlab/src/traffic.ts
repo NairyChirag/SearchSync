@@ -58,17 +58,25 @@ const changes: [weight: number, sql: string, values: () => unknown[]][] = [
     () => [`${word()} goods ${Date.now()}`],
   ],
 ];
-const totalWeight = changes.reduce((sum, [weight]) => sum + weight, 0);
+
+export interface TrafficOptions {
+  /** Whether to rename sellers and categories, each of which changes many documents. */
+  renames?: boolean;
+}
+
+const isRename = (sql: string): boolean => /^UPDATE (seller|category)/.test(sql);
 
 /** Random committed changes at a steady rate, until stopped. */
 export class Traffic {
   committed = 0;
   readonly #pool: Pool;
   readonly #perSecond: number;
+  readonly #changes: typeof changes;
   readonly #stop = new AbortController();
   #workers: Promise<void>[] = [];
 
-  constructor(pool: Pool, perSecond: number) {
+  constructor(pool: Pool, perSecond: number, { renames = true }: TrafficOptions = {}) {
+    this.#changes = changes.filter(([, sql]) => renames || !isRename(sql));
     this.#pool = pool;
     this.#perSecond = perSecond;
   }
@@ -93,15 +101,14 @@ export class Traffic {
   }
 
   async #change(): Promise<void> {
-    let roll = Math.random() * totalWeight;
+    const total = this.#changes.reduce((sum, [weight]) => sum + weight, 0);
+    let roll = Math.random() * total;
     const [, sql, values] =
-      changes.find(([weight]) => {
+      this.#changes.find(([weight]) => {
         roll -= weight;
         return roll < 0;
-      }) ?? pick(changes);
-    const parameters = /^UPDATE (seller|category)/.test(sql)
-      ? values()
-      : [await randomProductId(this.#pool), ...values()];
+      }) ?? pick(this.#changes);
+    const parameters = isRename(sql) ? values() : [await randomProductId(this.#pool), ...values()];
     try {
       await this.#pool.query(sql, parameters);
       this.committed++;

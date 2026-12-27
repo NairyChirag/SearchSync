@@ -4,12 +4,13 @@ import { loadConfig } from "@searchsync/contracts";
 import { Lab } from "./lab.ts";
 import { summary } from "./numbers.ts";
 
-// npm run bench -- [--seconds=60] [--rate=500] [--reindex]   Needs a running stack.
+// npm run bench -- [--seconds=60] [--rate=500] [--reindex] [--no-renames]   Needs a running stack.
 const { values } = parseArgs({
   options: {
     seconds: { type: "string", default: "60" },
     rate: { type: "string", default: "500" },
     reindex: { type: "boolean", default: false },
+    "no-renames": { type: "boolean", default: false },
   },
 });
 const seconds = Number(values.seconds);
@@ -70,7 +71,8 @@ let committed = 0;
 const readBefore = await readRows();
 const startedAt = Date.now();
 const freshness = await measureFreshness(async () => {
-  committed = await lab.withTraffic(rate, async () => {
+  const renames = !values["no-renames"];
+  const work = async () => {
     if (values.reindex) {
       const index = `products_v${(await lab.count("pipeline.index_build")) + 1}`;
       const reindexer = "services/reindexer/src/cli.ts";
@@ -84,7 +86,8 @@ const freshness = await measureFreshness(async () => {
       lab.note(`Switched to ${index}`);
       await sleep(5_000);
     } else await sleep(seconds * 1000);
-  });
+  };
+  committed = await lab.withTraffic(rate, work, { renames });
 });
 const elapsed = (Date.now() - startedAt) / 1000;
 stop = true;
