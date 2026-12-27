@@ -23,6 +23,15 @@ const parked = gauge("parked_documents", "Documents that an index refuses", ["in
 const driftFound = gauge("drift_found", "Differences the reconciler ever found");
 const driftOpen = gauge("drift_open", "Differences not repaired yet");
 const fanoutJobs = gauge("fanout_open_jobs", "Large changes still being expanded");
+const fanoutWaiting = gauge(
+  "fanout_waiting_seconds",
+  "Age of the oldest large change that is not fully passed on to its products",
+);
+const reconciledAgo = gauge(
+  "reconciled_seconds_ago",
+  "Time since the reconciler last finished checking the index",
+  ["index"],
+);
 const reindexProgress = gauge("reindex_progress", "Part of the products copied, 0 to 1", ["index"]);
 const reindexSeconds = gauge("reindex_remaining_seconds", "Estimated rest of the copy", ["index"]);
 const tombstones = gauge("tombstones", "Deleted products still kept in the index", ["index"]);
@@ -59,21 +68,29 @@ export function createSources(deps: {
         driftFound,
         driftOpen,
         fanoutJobs,
+        fanoutWaiting,
+        reconciledAgo,
         reindexProgress,
         reindexSeconds,
       ],
       async read() {
-        const [slot, counts, parkedRows, builds] = await Promise.all([
+        const [slot, counts, parkedRows, builds, checks] = await Promise.all([
           pool.query<{ active: boolean; status: string; lag: string }>(
             `SELECT active, wal_status AS status,
                     coalesce(pg_current_wal_lsn() - restart_lsn, 0) AS lag
              FROM pg_replication_slots WHERE slot_name = $1`,
             [REPLICATION_SLOT],
           ),
-          pool.query<Record<"found" | "open" | "jobs", string>>(
+          pool.query<Record<"found" | "open" | "jobs" | "waiting", string>>(
+            // Nobody repairs a retired index any more.
             `SELECT (SELECT count(*) FROM pipeline.drift) AS found,
-                    (SELECT count(*) FROM pipeline.drift WHERE repaired_at IS NULL) AS open,
-                    (SELECT count(*) FROM pipeline.fanout_job WHERE finished_at IS NULL) AS jobs`,
+                    (SELECT count(*) FROM pipeline.drift d
+                     WHERE repaired_at IS NULL AND NOT EXISTS (
+                       SELECT FROM pipeline.index_build b
+                       WHERE b.index_name = d.index_name AND b.state = 'retired')) AS open,
+                    count(*) AS jobs,
+                    coalesce(extract(epoch FROM now() - min(created_at)), 0) AS waiting
+             FROM pipeline.fanout_job WHERE finished_at IS NULL`,
           ),
           pool.query<{ index: string; n: string }>(
             `SELECT index_name AS index, count(p.product_id) AS n
@@ -86,6 +103,13 @@ export function createSources(deps: {
                     extract(epoch FROM now() - started_at)::float8 AS elapsed
              FROM pipeline.index_build WHERE state = 'backfilling'`,
           ),
+          pool.query<{ index: string; ago: number }>(
+            // A new index counts from its switch: nothing could check it before.
+            `SELECT index_name AS index,
+                    extract(epoch FROM now() - coalesce(reconciled_at, switched_at))::float8 AS ago
+             FROM pipeline.index_build
+             WHERE state IN ('live', 'standby') AND coalesce(reconciled_at, switched_at) IS NOT NULL`,
+          ),
         ]);
         const row = slot.rows[0];
         slotHealthy.set(row && row.status !== "lost" ? 1 : 0);
@@ -94,6 +118,9 @@ export function createSources(deps: {
         driftFound.set(Number(counts.rows[0]?.found));
         driftOpen.set(Number(counts.rows[0]?.open));
         fanoutJobs.set(Number(counts.rows[0]?.jobs));
+        fanoutWaiting.set(Number(counts.rows[0]?.waiting));
+        reconciledAgo.reset();
+        for (const { index, ago } of checks.rows) reconciledAgo.set({ index }, ago);
         parked.reset();
         for (const { index, n } of parkedRows.rows) parked.set({ index }, Number(n));
         reindexProgress.reset();

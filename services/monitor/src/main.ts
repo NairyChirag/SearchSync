@@ -4,14 +4,14 @@ import { createPool } from "@searchsync/db";
 import { createLagReader, createLog, errorText } from "@searchsync/kafka";
 import { Gauge, Histogram, serveMetrics } from "@searchsync/metrics";
 import { createSearchClient } from "@searchsync/search";
-import { Canary, createSources, refresh } from "./index.ts";
+import { Canary, createSources, QUERY_TIMEOUT_MS, refresh } from "./index.ts";
 
 const REFRESH_MS = 5_000;
 const CANARY_MS = 5_000;
 
 const config = loadConfig();
 const log = createLog("monitor");
-const pool = createPool(config.DATABASE_URL);
+const pool = createPool(config.DATABASE_URL, QUERY_TIMEOUT_MS);
 const search = createSearchClient(config.OPENSEARCH_URL);
 const stop = new AbortController();
 const { signal } = stop;

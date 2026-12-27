@@ -112,3 +112,35 @@ test("leaves parked documents to the parking lot", async () => {
   const [result] = await reconcile(reconciler, options);
   expect(result).toMatchObject({ suspects: 1, drift: 0 });
 });
+
+test("closes drift that was repaired after its own pass had failed", async () => {
+  const { reconciler, pool } = await start();
+  // As if the pass had stopped right after it sent the repair.
+  await pool.query(
+    `INSERT INTO pipeline.drift (index_name, product_id, difference, likely_cause)
+     VALUES ($1, 50, 'missing', 'test')`,
+    [FIRST_INDEX],
+  );
+  await reconcile(reconciler, options);
+  const { rows } = await pool.query(
+    "SELECT repaired_at IS NOT NULL AS repaired FROM pipeline.drift",
+  );
+  expect(rows).toEqual([{ repaired: true }]);
+});
+
+test("records when it finished, and only if it did", async () => {
+  const { reconciler, pool } = await start();
+  const finished = async () =>
+    (await pool.query("SELECT reconciled_at AS at FROM pipeline.index_build")).rows[0].at;
+
+  await pool.query("UPDATE product SET title = 'Different' WHERE id = 51");
+  const failing = {
+    ...reconciler,
+    changesDelivered: () => Promise.reject(new Error("Debezium is down")),
+  };
+  await expect(reconcile(failing, options)).rejects.toThrow("Debezium is down");
+  expect(await finished()).toBeNull();
+
+  await reconcile(reconciler, options);
+  expect(await finished()).toBeInstanceOf(Date);
+});

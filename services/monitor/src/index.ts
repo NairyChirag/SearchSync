@@ -4,6 +4,9 @@ import type { Source } from "./sources.ts";
 export { Canary } from "./canary.ts";
 export { createSources, type Source } from "./sources.ts";
 
+/** Without a limit, a Postgres that hangs would leave the last values on display for ever. */
+export const QUERY_TIMEOUT_MS = 10_000;
+
 const up = new Gauge({
   name: "searchsync_source_up",
   help: "1 if the monitor could read this part of the system",

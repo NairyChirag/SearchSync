@@ -61,6 +61,15 @@ Deadline: the change topics keep messages for 24 hours and the dirty topics for 
 was down for longer **skips what expired without an error**. If that happened, run a full reindex as
 in [SlotLost](#slotlost), steps 2 to 4.
 
+## FanoutStuck
+
+A renamed seller or category is not reaching its products. Changes to single products are not
+affected, so search looks fresh. Read `docker compose logs fanout` and start it again if it stopped:
+`docker compose up -d fanout`. It goes on where it was.
+
+If it is running without errors, there are more large renames than it can expand. They are done in
+order, and nothing is lost.
+
 ## DocumentsParked
 
 OpenSearch refused single documents, for example because a value is too long. All others are fine.
@@ -80,6 +89,14 @@ The reconciler found documents that differ from Postgres, and sent them to be wr
 Repairs hide the symptom, so find the cause. Somebody changed OpenSearch directly, a consumer was
 down for longer than the retention, or there is a bug. Rows without `repaired_at` could not be
 repaired: check [DocumentsParked](#documentsparked) and the indexer.
+
+## ReconcilerStuck
+
+The reconciler has not finished checking an index for hours, so drift may exist that nobody sees. Read
+`docker compose logs reconciler`. It tries again a minute after each error, so look for one that
+repeats, and start it again if it stopped: `docker compose up -d reconciler`.
+
+`npm run compare` checks everything at once in the meantime.
 
 ## OpenSearchOverloaded
 
@@ -105,4 +122,5 @@ keep up to date does not exist: a missing index is never created with a guessed 
 ## MonitorBlind
 
 The monitor cannot read one part of the system, or is down itself. Other alerts about that part
-cannot fire until this is fixed. Its logs name the error.
+cannot fire until this is fixed. Its logs name the error. A part that hangs counts as unreadable after
+10 seconds, and its graphs end instead of showing old values.

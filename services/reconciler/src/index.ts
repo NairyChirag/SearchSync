@@ -89,7 +89,8 @@ async function reconcileIndex(
   if (raised) log("error", "Stored versions were above the version sequence", { index, ...raised });
 
   const drift = await confirm(deps, build, suspects, options);
-  const repaired = drift.size === 0 ? 0 : await repair(deps, build, drift, options);
+  if (drift.size > 0) await repair(deps, build, drift, options);
+  const open = await closeRepairedDrift(deps, index);
   const tombstonesRemoved = await removeOldTombstones(
     search,
     index,
@@ -101,9 +102,12 @@ async function reconcileIndex(
     documents,
     suspects: suspects.size,
     drift: drift.size,
-    repaired,
+    repaired: [...drift.keys()].filter((id) => !open.has(id)).length,
     tombstonesRemoved,
   };
+  await pool.query("UPDATE pipeline.index_build SET reconciled_at = now() WHERE index_name = $1", [
+    index,
+  ]);
   log(drift.size === 0 ? "info" : "warn", "Reconciled", result);
   return result;
 }
@@ -131,13 +135,14 @@ async function confirm(
   return differences;
 }
 
+/** Records drift, has it written again, and waits until that is done. */
 async function repair(
   deps: ReconcilerDeps,
   build: IndexBuild,
   drift: Map<string, string>,
   options: ReconcileOptions,
-): Promise<number> {
-  const { pool, search, log } = deps;
+): Promise<void> {
+  const { pool, log } = deps;
   const ids = [...drift.keys()];
   for (const [productId, difference] of drift) {
     log("warn", "Drift", { index: build.index, productId, difference });
@@ -161,18 +166,32 @@ async function repair(
     })),
   );
   await waitForIndexer(deps, build, options);
+}
 
-  const remaining = await findDifferences(pool, search, build.index, ids);
-  const repaired = ids.filter((id) => !remaining.has(id));
+/**
+ * Checks all recorded drift that is still open, and returns the products that still differ. This
+ * includes drift of earlier passes, which may have failed between the repair and this check.
+ */
+async function closeRepairedDrift(
+  { pool, search, log }: ReconcilerDeps,
+  index: string,
+): Promise<Set<string>> {
+  const { rows } = await pool.query<{ id: string }>(
+    `SELECT DISTINCT product_id AS id FROM pipeline.drift
+     WHERE index_name = $1 AND repaired_at IS NULL`,
+    [index],
+  );
+  const ids = rows.map((row) => row.id);
+  const remaining = new Set((await findDifferences(pool, search, index, ids)).keys());
   await pool.query(
     `UPDATE pipeline.drift SET repaired_at = now()
      WHERE index_name = $1 AND product_id = ANY($2::bigint[]) AND repaired_at IS NULL`,
-    [build.index, repaired],
+    [index, ids.filter((id) => !remaining.has(id))],
   );
   if (remaining.size > 0) {
-    log("error", "Some drift is not repaired yet", { index: build.index, count: remaining.size });
+    log("error", "Some drift is not repaired yet", { index, count: remaining.size });
   }
-  return repaired.length;
+  return remaining;
 }
 
 export function likelyCause(difference: string): string {

@@ -16,6 +16,7 @@
     "format": "biome check --write .",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
+    "test:alerts": "docker run --rm -v ./ops/prometheus:/rules:ro --entrypoint promtool prom/prometheus:v3.17.0 test rules /rules/alerts.test.yml",
     "db:migrate": "node packages/db/src/cli.ts",
     "seed": "node tools/generator/src/cli.ts",
     "setup:pipeline": "node tools/setup/src/cli.ts",
@@ -31,7 +32,8 @@
     "start:fanout": "node services/fanout/src/main.ts",
     "recover": "node tools/setup/src/recover.ts",
     "fault": "node tools/faultlab/src/cli.ts",
-    "bench": "node tools/faultlab/src/bench.ts"
+    "bench": "node tools/faultlab/src/bench.ts",
+    "bench:reads": "node tools/faultlab/src/read-load.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",

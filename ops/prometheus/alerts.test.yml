@@ -1,0 +1,85 @@
+# promtool test rules alerts.test.yml   (npm run test:alerts)
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: A stopped connector shows how much WAL is kept, not whether the slot is active
+    interval: 1m
+    input_series:
+      - { series: 'searchsync_slot_active{job="monitor"}', values: "0x10" }
+      - { series: 'searchsync_slot_lag_bytes{job="monitor"}', values: "5e6x10" }
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SlotLag
+        exp_alerts:
+          - exp_labels: { severity: critical, job: monitor }
+            exp_annotations:
+              summary: "Postgres keeps 4.768MiB of WAL that Debezium has not read"
+              runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#slotlag
+
+  - name: A little WAL is normal while the connector restarts
+    interval: 1m
+    input_series:
+      - { series: searchsync_slot_active, values: "0x10" }
+      - { series: searchsync_slot_lag_bytes, values: "1000x10" }
+    alert_rule_test:
+      - { eval_time: 5m, alertname: SlotLag, exp_alerts: [] }
+
+  - name: A large change that nobody expands
+    interval: 1m
+    input_series:
+      - { series: searchsync_fanout_waiting_seconds, values: "0+60x30" }
+    alert_rule_test:
+      - { eval_time: 9m, alertname: FanoutStuck, exp_alerts: [] }
+      - eval_time: 15m
+        alertname: FanoutStuck
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "A large change has waited 15m 0s to be passed on to its products"
+              runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#fanoutstuck
+
+  - name: A reconciler that no longer finishes
+    interval: 1m
+    input_series:
+      - { series: 'searchsync_reconciled_seconds_ago{index="products_v1"}', values: "0+60x300" }
+    alert_rule_test:
+      - { eval_time: 3h, alertname: ReconcilerStuck, exp_alerts: [] }
+      - eval_time: 4h
+        alertname: ReconcilerStuck
+        exp_alerts:
+          - exp_labels: { severity: warning, index: products_v1 }
+            exp_annotations:
+              summary: "products_v1 was last checked against Postgres 4h 0m 0s ago"
+              runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#reconcilerstuck
+
+  - name: A stack that was off overnight has time for its first check
+    interval: 1m
+    input_series:
+      - {
+          series: 'searchsync_reconciled_seconds_ago{index="products_v1"}',
+          values: "36000+60x30 0+60x60",
+        }
+    alert_rule_test:
+      - { eval_time: 30m, alertname: ReconcilerStuck, exp_alerts: [] }
+      - { eval_time: 80m, alertname: ReconcilerStuck, exp_alerts: [] }
+
+  - name: The monitor says what it cannot read, or that it is down
+    interval: 1m
+    input_series:
+      - { series: 'up{job="monitor"}', values: "1x5 0x10" }
+      - { series: 'searchsync_source_up{source="postgres"}', values: "0x4" }
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: MonitorBlind
+        exp_alerts:
+          - exp_labels: { severity: critical, source: postgres }
+            exp_annotations:
+              summary: "The monitor cannot read postgres"
+              runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#monitorblind
+      - eval_time: 14m
+        alertname: MonitorBlind
+        exp_alerts:
+          - exp_labels: { severity: critical, job: monitor }
+            exp_annotations:
+              summary: "The monitor is down"
+              runbook: https://github.com/NairyChirag/SearchSync/blob/main/docs/RUNBOOK.md#monitorblind

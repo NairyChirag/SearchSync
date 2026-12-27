@@ -9,10 +9,16 @@ const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("../../../db/migrations", imp
 // Any fixed number works, as long as nothing else in this database locks the same one.
 const MIGRATION_LOCK = 7_326_001;
 
-/** Pool for the primary. bigint columns come back as strings, never rounded. */
-export function createPool(databaseUrl: string): Pool {
+/**
+ * Pool for the primary. bigint columns come back as strings, never rounded. With a timeout, a
+ * query or a new connection that takes longer than this rejects.
+ */
+export function createPool(databaseUrl: string, timeoutMs?: number): Pool {
   // Strings are pg's default for bigint, so there is no type parser to set.
-  const pool = new Pool({ connectionString: databaseUrl });
+  const pool = new Pool({
+    connectionString: databaseUrl,
+    ...(timeoutMs && { query_timeout: timeoutMs, connectionTimeoutMillis: timeoutMs }),
+  });
   // The pool replaces a lost idle connection by itself, but without a listener the process ends.
   pool.on("error", (error) => console.error("Lost an idle Postgres connection:", error.message));
   return pool;
