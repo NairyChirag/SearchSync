@@ -90,6 +90,13 @@ Look at `npm run reindex -- status` as well. Every index that is not retired get
 every change, so an old index that you keep for a rollback costs as much writing as the live one.
 Once you no longer need it, remove it with `npm run reindex -- retire --index=<name>`.
 
+## A node is lost during a reindex
+
+Search and live changes go on, because the live index has a copy on another node. The new index has
+none until it is filled, so `build` retries until the node is back. It can be stopped at any time and
+run again with the same `--index`, and it goes on where it was. If the node is lost for good, remove
+the new index with `npm run reindex -- abandon --index=<name>` and build another.
+
 ## IndexerDown
 
 `docker compose up -d indexer`, then read why it stopped. It stops by itself if an index it should
