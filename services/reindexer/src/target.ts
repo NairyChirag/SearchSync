@@ -19,6 +19,7 @@ const META_KEY = "searchsync_settings";
 interface LiveSettings {
   refresh_interval: string | null;
   number_of_replicas: string | null;
+  auto_expand_replicas: string | null;
 }
 
 export function checkDefinition(definition: IndexDefinition): void {
@@ -41,14 +42,13 @@ export async function createTargetIndex(
   const live: LiveSettings = {
     refresh_interval: asText(intended?.refresh_interval),
     number_of_replicas: asText(intended?.number_of_replicas),
+    auto_expand_replicas: asText(intended?.auto_expand_replicas),
   };
   const { body: mapping } = await search.indices.getMapping({ index });
   const meta = { ...mapping[index]?.mappings._meta, [META_KEY]: live };
   await search.indices.putMapping({ index, body: { _meta: meta } }, ADMIN_REQUEST);
-  await search.indices.putSettings(
-    { index, body: { index: { refresh_interval: "-1", number_of_replicas: 0 } } },
-    ADMIN_REQUEST,
-  );
+  const cheap = { refresh_interval: "-1", number_of_replicas: 0, auto_expand_replicas: "false" };
+  await search.indices.putSettings({ index, body: { index: cheap } }, ADMIN_REQUEST);
 }
 
 const asText = (value: unknown): string | null =>

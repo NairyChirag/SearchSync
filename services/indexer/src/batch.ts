@@ -5,7 +5,9 @@ import type { VersionedWrite } from "@searchsync/versioning";
 import type { ParkedStore, RejectedWrite } from "./parked.ts";
 
 const RETRY_BASE_MS = 100;
-const RETRY_MAX_MS = 5_000;
+// Short, because the next batch of the lane waits for this one. What protects an overloaded
+// OpenSearch is the limit on requests at once, not this wait.
+const RETRY_MAX_MS = 1_000;
 
 export interface BatchDeps {
   prepareWrites(productIds: Iterable<string>): Promise<VersionedWrite[]>;

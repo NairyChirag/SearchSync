@@ -166,6 +166,8 @@ Each entry: context, options, choice, consequence.
 
 **Choice.** A place is taken for one read or one request, and given back during waits. Requests carry up to 500 documents. The live lane takes up to 4,000 messages at once, so that there is always a request to send.
 
+Between tries a request waits at most 1 s, not 5 s. The next batch waits for the slowest request of this one, so one that was refused many times in a row held up everything: a CI run measured 63 s. In a simulation of 5-minute overloads with 180 changes per second and one place, 11 of 40 had a change that took over 60 s with the longer wait, and 0 of 40 with the shorter one.
+
 **Consequence.** While live changes have a backlog under overload, bulk work gets almost nothing through.
 
 ## 19. The fault lab's writes rename sellers at random, not the seller of a random product

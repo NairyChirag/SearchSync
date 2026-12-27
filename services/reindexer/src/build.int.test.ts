@@ -139,15 +139,23 @@ describe("build", () => {
       return body[INDEX]?.settings?.index;
     };
     const definition = {
-      settings: { refresh_interval: "7s", number_of_shards: 1, number_of_replicas: 0 },
+      settings: { refresh_interval: "7s", number_of_shards: 1, auto_expand_replicas: "0-1" },
       mappings: { _meta: { owner: "shop" }, properties: { title: { type: "text" } } },
     };
     const crash: CrashPoint = { when: "after", call: /^search\.bulk$/ };
     await expect(build(crashingAt(deps, crash), { ...small, definition })).rejects.toThrow();
-    expect(await settings()).toMatchObject({ refresh_interval: "-1", number_of_replicas: "0" });
+    expect(await settings()).toMatchObject({
+      refresh_interval: "-1",
+      number_of_replicas: "0",
+      auto_expand_replicas: "false",
+    });
 
     await build(deps, small);
-    expect(await settings()).toMatchObject({ refresh_interval: "7s", number_of_shards: "1" });
+    expect(await settings()).toMatchObject({
+      refresh_interval: "7s",
+      number_of_shards: "1",
+      auto_expand_replicas: "0-1",
+    });
     const { body } = await search.indices.getMapping({ index: INDEX });
     expect(body[INDEX]?.mappings._meta).toMatchObject({ owner: "shop" });
     await expect(
